@@ -39,6 +39,7 @@ import {
   AlertTriangle,
   Reply
 } from 'lucide-react';
+import { uploadFileDirectly } from '../../lib/directUploadService';
 
 interface Comment {
   id: string;
@@ -281,10 +282,10 @@ export const MediaEngine: React.FC<{
       return;
     }
 
-    const maxVideo = 500 * 1024 * 1024;
+    const maxVideo = 700 * 1024 * 1024;
     const maxAudio = 100 * 1024 * 1024;
     if (isVideo && file.size > maxVideo) {
-      setUploadError(`Video exceeds maximum 500 MB limit (${Math.round(file.size / 1024 / 1024)} MB).`);
+      setUploadError(`Video exceeds maximum 700 MB limit (${Math.round(file.size / 1024 / 1024)} MB).`);
       return;
     }
     if (isAudio && file.size > maxAudio) {
@@ -310,76 +311,26 @@ export const MediaEngine: React.FC<{
 
     try {
       const category = newType === 'PODCAST' ? 'AUDIO' : 'VIDEO';
-      const intentRes = await fetch('/api/media/upload-intent', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: selectedFile.name,
-          contentType: selectedFile.type || (category === 'AUDIO' ? 'audio/mpeg' : 'video/mp4'),
-          fileSizeBytes: selectedFile.size,
-          mediaCategory: category,
-          title: newTitle.trim()
-        })
+      await uploadFileDirectly({
+        file: selectedFile,
+        mediaCategory: category,
+        purpose: 'BROADCAST',
+        title: newTitle.trim(),
+        summary: newSummary.trim(),
+        type: newType,
+        category: 'Real Estate Intelligence',
+        duration: newDuration || '20:00',
+        thumbnailUrl: 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=800&q=80',
+        status: 'PUBLISHED',
+        onProgress: (p) => {
+          setUploadProgress(p.percent);
+          if (p.status === 'INITIATING') setUploadStatus('GETTING_INTENT');
+          else if (p.status === 'UPLOADING') setUploadStatus('UPLOADING');
+          else if (p.status === 'VERIFYING') setUploadStatus('VERIFYING');
+          else if (p.status === 'SUCCESS') setUploadStatus('SUCCESS');
+          else if (p.status === 'ERROR') setUploadStatus('ERROR');
+        }
       });
-
-      const intentData = await intentRes.json();
-      if (!intentRes.ok || !intentData.allowed) {
-        throw new Error(intentData.error || 'Failed to initialize upload session');
-      }
-
-      const { uploadUrl, uploadId } = intentData;
-      setUploadStatus('UPLOADING');
-
-      // Streaming binary upload to Google Drive proxy
-      await new Promise<void>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('PUT', uploadUrl, true);
-        xhr.setRequestHeader('Content-Type', selectedFile.type || (category === 'AUDIO' ? 'audio/mpeg' : 'video/mp4'));
-
-        xhr.upload.onprogress = event => {
-          if (event.lengthComputable) {
-            const percent = Math.round((event.loaded / event.total) * 100);
-            setUploadProgress(percent);
-          }
-        };
-
-        xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve();
-          } else {
-            reject(new Error(`Storage rejected upload with status ${xhr.status}: ${xhr.statusText}`));
-          }
-        };
-
-        xhr.onerror = () => {
-          reject(new Error('Network connection failed during upload. Check storage configuration.'));
-        };
-
-        xhr.send(selectedFile);
-      });
-
-      // Verification via HeadObject on backend
-      setUploadStatus('VERIFYING');
-      const completeRes = await fetch('/api/media/upload-complete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          uploadId,
-          title: newTitle.trim(),
-          summary: newSummary.trim(),
-          type: newType,
-          category: 'Real Estate Intelligence',
-          duration: newDuration || '20:00',
-          host: newHost.trim() || 'Swamy Reddy Javidi',
-          thumbnail: 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=800&q=80',
-          status: 'PUBLISHED'
-        })
-      });
-
-      const completeData = await completeRes.json();
-      if (!completeRes.ok) {
-        throw new Error(completeData.error || 'Failed to verify upload on server.');
-      }
 
       setUploadStatus('SUCCESS');
       showToast(`Broadcast "${newTitle.trim()}" successfully uploaded and verified in Google Drive!`);

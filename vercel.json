@@ -75,5 +75,11 @@
       "maxDuration": 30,
       "includeFiles": "dist-server/**"
     }
-  }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/cleanup-stale-uploads",
+      "schedule": "0 */4 * * *"
+    }
+  ]
 }

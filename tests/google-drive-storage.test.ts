@@ -128,15 +128,15 @@ test('Google Drive Storage: Validation rejects invalid MIME types and oversized 
   assert.equal(badMimeAudio.allowed, false);
   assert.match(badMimeAudio.error || '', /Invalid audio format/);
 
-  // Oversized video (> 500 MB)
+  // Oversized video (> 700 MB)
   const oversizedVideo = await createUploadIntent({
     filename: 'huge_broadcast.mp4',
     contentType: 'video/mp4',
-    fileSizeBytes: 501 * 1024 * 1024,
+    fileSizeBytes: 701 * 1024 * 1024,
     mediaCategory: 'VIDEO'
   });
   assert.equal(oversizedVideo.allowed, false);
-  assert.match(oversizedVideo.error || '', /exceeds maximum size limit of 500 MB/);
+  assert.match(oversizedVideo.error || '', /exceeds maximum size limit of 700 MB/);
 
   // Oversized audio (> 100 MB)
   const oversizedAudio = await createUploadIntent({
@@ -341,7 +341,7 @@ test('HTTP API: Full lifecycle testing for Google Drive Media Storage', async ()
     assert.equal(configRes.status, 200);
     const configData = await configRes.json();
     assert.ok(typeof configData.configured === 'boolean');
-    assert.equal(configData.maxVideoSizeBytes, 500 * 1024 * 1024);
+    assert.equal(configData.maxVideoSizeBytes, 700 * 1024 * 1024);
 
     // 1b. OAuth Authorize Endpoint: RBAC & State validation
     const anonAuthRes = await fetch(`${baseUrl}/api/auth/google-drive/authorize`);

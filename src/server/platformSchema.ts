@@ -114,11 +114,30 @@ CREATE TABLE IF NOT EXISTS media_upload_intents (
   status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
   expires_at TIMESTAMPTZ NOT NULL,
   completed_at TIMESTAMPTZ,
+  session_uri_enc TEXT,
+  client_checksum VARCHAR(128),
+  verified_checksum VARCHAR(128),
+  magic_bytes_verified BOOLEAN DEFAULT FALSE,
+  failure_reason TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
+ALTER TABLE media_upload_intents ADD COLUMN IF NOT EXISTS session_uri_enc TEXT;
+ALTER TABLE media_upload_intents ADD COLUMN IF NOT EXISTS client_checksum VARCHAR(128);
+ALTER TABLE media_upload_intents ADD COLUMN IF NOT EXISTS verified_checksum VARCHAR(128);
+ALTER TABLE media_upload_intents ADD COLUMN IF NOT EXISTS magic_bytes_verified BOOLEAN DEFAULT FALSE;
+ALTER TABLE media_upload_intents ADD COLUMN IF NOT EXISTS failure_reason TEXT;
 CREATE INDEX IF NOT EXISTS idx_media_upload_intents_user ON media_upload_intents(user_id);
 CREATE INDEX IF NOT EXISTS idx_media_upload_intents_status ON media_upload_intents(status);
+
+CREATE TABLE IF NOT EXISTS system_distributed_locks (
+  lock_key VARCHAR(64) PRIMARY KEY,
+  owner_token VARCHAR(64) NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_system_distributed_locks_expiry ON system_distributed_locks(expires_at);
 
 CREATE TABLE IF NOT EXISTS professional_profiles (
   user_id VARCHAR(64) PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -490,7 +509,12 @@ export const SQLITE_COLUMN_STATEMENTS = [
   'ALTER TABLE media_items ADD COLUMN end_time TEXT',
   'ALTER TABLE media_items ADD COLUMN replay_url TEXT',
   'ALTER TABLE media_items ADD COLUMN provider_video_id TEXT',
-  'ALTER TABLE media_items ADD COLUMN content_type TEXT DEFAULT \'VIDEO\''
+  'ALTER TABLE media_items ADD COLUMN content_type TEXT DEFAULT \'VIDEO\'',
+  'ALTER TABLE media_upload_intents ADD COLUMN session_uri_enc TEXT',
+  'ALTER TABLE media_upload_intents ADD COLUMN client_checksum TEXT',
+  'ALTER TABLE media_upload_intents ADD COLUMN verified_checksum TEXT',
+  'ALTER TABLE media_upload_intents ADD COLUMN magic_bytes_verified INTEGER DEFAULT 0',
+  'ALTER TABLE media_upload_intents ADD COLUMN failure_reason TEXT'
 ];
 
 export const SQLITE_TABLE_SQL = `
@@ -709,11 +733,25 @@ CREATE TABLE IF NOT EXISTS media_upload_intents (
   status TEXT NOT NULL DEFAULT 'PENDING',
   expires_at TEXT NOT NULL,
   completed_at TEXT,
+  session_uri_enc TEXT,
+  client_checksum TEXT,
+  verified_checksum TEXT,
+  magic_bytes_verified INTEGER DEFAULT 0,
+  failure_reason TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sqlite_media_upload_intents_user ON media_upload_intents(user_id);
 CREATE INDEX IF NOT EXISTS idx_sqlite_media_upload_intents_status ON media_upload_intents(status);
+
+CREATE TABLE IF NOT EXISTS system_distributed_locks (
+  lock_key TEXT PRIMARY KEY,
+  owner_token TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sqlite_system_distributed_locks_expiry ON system_distributed_locks(expires_at);
 CREATE TABLE IF NOT EXISTS user_notification_preferences (
   user_id TEXT PRIMARY KEY,
   community_replies INTEGER DEFAULT 1,

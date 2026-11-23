@@ -2,6 +2,9 @@ import crypto from 'node:crypto';
 import {
   getGoogleDriveConfig,
   verifyDriveFile,
+  resolveDestinationFolderId,
+  initiateResumableDriveUpload,
+  encryptSessionUri,
   DRIVE_STORAGE_LIMITS,
   DRIVE_ALLOWED_MIME_TYPES
 } from './googleDriveStorage.ts';
@@ -55,6 +58,7 @@ export interface UploadIntentRequest {
   mediaCategory: 'AUDIO' | 'VIDEO' | 'IMAGE';
   podcastOrVideoTitle?: string;
   userId?: string;
+  origin?: string;
 }
 
 export interface UploadIntentResponse {
@@ -63,6 +67,7 @@ export interface UploadIntentResponse {
   uploadId?: string;
   storageKey?: string;
   uploadUrl?: string;
+  sessionUriEnc?: string;
   publicUrl?: string;
   expiresInSeconds?: number;
   isMockProvider?: boolean;
@@ -80,9 +85,10 @@ export function getPublicPlaybackUrl(storageKey: string, mediaId?: string): stri
 
 /**
  * Validates and initializes an authorized media upload session for Google Drive storage.
+ * Creates a direct resumable session with Google Drive API v3 when configured.
  */
 export async function createUploadIntent(request: UploadIntentRequest): Promise<UploadIntentResponse> {
-  const { filename, contentType, fileSizeBytes, mediaCategory } = request;
+  const { filename, contentType, fileSizeBytes, mediaCategory, origin } = request;
 
   if (!filename || !contentType || !fileSizeBytes) {
     return { allowed: false, error: 'Filename, contentType, and fileSizeBytes are required' };
@@ -90,7 +96,7 @@ export async function createUploadIntent(request: UploadIntentRequest): Promise<
 
   // File size validation
   if (mediaCategory === 'VIDEO' && fileSizeBytes > STORAGE_LIMITS.MAX_VIDEO_SIZE_BYTES) {
-    return { allowed: false, error: `Video file exceeds maximum size limit of 500 MB (provided: ${Math.round(fileSizeBytes / 1024 / 1024)} MB)` };
+    return { allowed: false, error: `Video file exceeds maximum size limit of 700 MB (provided: ${Math.round(fileSizeBytes / 1024 / 1024)} MB)` };
   }
   if (mediaCategory === 'AUDIO' && fileSizeBytes > STORAGE_LIMITS.MAX_AUDIO_SIZE_BYTES) {
     return { allowed: false, error: `Audio file exceeds maximum size limit of 100 MB (provided: ${Math.round(fileSizeBytes / 1024 / 1024)} MB)` };
@@ -120,16 +126,43 @@ export async function createUploadIntent(request: UploadIntentRequest): Promise<
   const config = getMediaStorageConfig();
 
   if (config.configured) {
-    // When Google Drive is configured, stream directly via backend proxy upload endpoint
-    return {
-      allowed: true,
-      uploadId,
-      storageKey,
-      uploadUrl: `/api/media/drive-upload?uploadId=${uploadId}`,
-      publicUrl: `/api/media/drive-stream/${storageKey}`,
-      expiresInSeconds: 3600,
-      isMockProvider: false
-    };
+    try {
+      // 1. Resolve pending destination folder in Google Drive
+      const pendingFolderId = await resolveDestinationFolderId(mediaCategory, 'PENDING');
+
+      // 2. Initiate Resumable Upload Session directly with Google Drive API v3
+      // Pass client origin so Google Drive includes CORS headers for direct browser upload
+      const uploadUri = await initiateResumableDriveUpload({
+        filename: `${uploadId}.${cleanExt}`,
+        contentType: normalizedMime,
+        fileSizeBytes,
+        folderId: pendingFolderId,
+        origin
+      });
+
+      // 3. Encrypt session URI with AES-256-GCM domain-separated key for storage
+      const sessionUriEnc = encryptSessionUri(uploadUri);
+
+      return {
+        allowed: true,
+        uploadId,
+        storageKey,
+        uploadUrl: uploadUri,
+        sessionUriEnc,
+        publicUrl: `/api/media/drive-stream/${storageKey}`,
+        expiresInSeconds: 3600,
+        isMockProvider: false
+      };
+    } catch (err: any) {
+      console.error('[MediaStorage] Failed to initiate Google Drive resumable session:', err.message);
+      // In production, fail closed
+      if (process.env.NODE_ENV === 'production') {
+        return {
+          allowed: false,
+          error: `Failed to initiate cloud upload session with Google Drive: ${err.message}`
+        };
+      }
+    }
   }
 
   // In production, fail closed: never switch to simulated storage
@@ -140,7 +173,7 @@ export async function createUploadIntent(request: UploadIntentRequest): Promise<
     };
   }
 
-  // Simulated fallback when credentials are not configured in local development
+  // Simulated fallback when credentials are not configured in local development / test
   return {
     allowed: true,
     uploadId,
@@ -158,14 +191,21 @@ export async function createUploadIntent(request: UploadIntentRequest): Promise<
 export async function verifyObjectInStorage(
   storageKey: string,
   expectedMime?: string,
-  expectedSize?: number
+  expectedSize?: number,
+  options?: {
+    expectedMd5?: string;
+    mediaCategory?: 'VIDEO' | 'AUDIO' | 'IMAGE';
+    skipMagicBytes?: boolean;
+  }
 ): Promise<{
   verified: boolean;
   actualSizeBytes?: number;
   actualMimeType?: string;
+  md5Checksum?: string;
+  magicBytesVerified?: boolean;
   error?: string;
 }> {
-  return verifyDriveFile(storageKey, expectedMime, expectedSize);
+  return verifyDriveFile(storageKey, expectedMime, expectedSize, options);
 }
 
 /**

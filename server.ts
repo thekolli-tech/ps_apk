@@ -137,6 +137,8 @@ import {
   claimUploadIntent,
   finalizeUploadIntent,
   failUploadIntent,
+  getStaleUploadIntents,
+  isStorageKeyInUse,
   getUserNotificationPreferences,
   updateUserNotificationPreferences,
   getPreferencesByUnsubscribeToken,
@@ -169,8 +171,13 @@ import {
   exchangeOAuthCodeForTokens,
   createOAuthState,
   validateOAuthState,
-  saveStoredRefreshToken
+  saveStoredRefreshToken,
+  decryptSessionUri,
+  queryDriveUploadOffset,
+  validateMediaMagicBytes,
+  DRIVE_STORAGE_LIMITS
 } from './src/server/googleDriveStorage.ts';
+import { acquireDistributedLock, releaseDistributedLock, renewDistributedLock, DistributedLockHandle } from './src/server/distributedLock.ts';
 import { getLiveStreamingConfig, initializeBroadcastStream, sanitizeBroadcastForViewer } from './src/server/liveStreamService.ts';
 import { validateAvatarUpload } from './src/shared/avatar.ts';
 import { checkPostgresHealth, checkSchemaReadiness, redactDatabaseError } from './src/server/postgres.ts';
@@ -3979,28 +3986,42 @@ app.get('/api/media/storage/config', (req: Request, res: Response): void => {
   res.json(fullConfig);
 });
 
-// Create Upload Intent (Super Admin only, validates file type & size, records intent in DB)
-app.post('/api/media/upload-intent', requireSuperAdminOnly, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+// Middleware to authorize upload intent creation:
+// Authenticated members are permitted for video testimonials; Super Admin required for all other media
+const authorizeUploadIntent = (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+  const purpose = String(req.body?.purpose || req.body?.mediaCategory || '').toUpperCase();
+  if (purpose === 'TESTIMONIAL') {
+    return requireAuth(req, res, next);
+  }
+  return requireSuperAdminOnly(req, res, next);
+};
+
+// Create Upload Intent (Authoritative Session Initiation)
+app.post('/api/media/upload-intent', authorizeUploadIntent, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
-    const { filename, fileName, contentType, mimeType, fileSizeBytes, fileSize, mediaCategory, purpose, title } = req.body;
+    const { filename, fileName, contentType, mimeType, fileSizeBytes, fileSize, mediaCategory, purpose, title, clientChecksum } = req.body;
     const resolvedName = filename || fileName;
     const resolvedType = contentType || mimeType;
     const resolvedSize = Number(fileSizeBytes || fileSize);
-    const rawCategory = String(mediaCategory || purpose || 'VIDEO').toUpperCase();
+    const rawCategory = String(mediaCategory || (purpose === 'TESTIMONIAL' ? 'VIDEO' : 'VIDEO')).toUpperCase();
     const resolvedCategory = (rawCategory === 'AUDIO' || rawCategory === 'IMAGE') ? (rawCategory as 'AUDIO' | 'IMAGE') : 'VIDEO';
+    const clientOrigin = (req.headers.origin as string) || (req.headers.referer as string) || undefined;
 
     if (!resolvedName || !resolvedType || !resolvedSize) {
       res.status(400).json({ error: 'filename, contentType, and fileSizeBytes are required.' });
       return;
     }
+
     const intent = await createUploadIntent({
       filename: resolvedName,
       contentType: resolvedType,
       fileSizeBytes: resolvedSize,
       mediaCategory: resolvedCategory,
       podcastOrVideoTitle: title,
-      userId: req.user.id
+      userId: req.user.id,
+      origin: clientOrigin
     });
+
     if (!intent.allowed) {
       res.status(400).json({ error: intent.error || 'Upload not permitted' });
       return;
@@ -4018,18 +4039,29 @@ app.post('/api/media/upload-intent', requireSuperAdminOnly, async (req: Authenti
         media_category: resolvedCategory,
         status: 'PENDING',
         expires_at: expiresAt,
+        session_uri_enc: intent.sessionUriEnc || null,
+        client_checksum: typeof clientChecksum === 'string' ? clientChecksum.trim() : null,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       });
     }
 
-    res.json(intent);
+    // Return upload session parameters to browser (never expose session_uri_enc)
+    res.json({
+      allowed: intent.allowed,
+      uploadId: intent.uploadId,
+      uploadUrl: intent.uploadUrl,
+      storageKey: intent.storageKey,
+      publicUrl: intent.publicUrl,
+      expiresInSeconds: intent.expiresInSeconds,
+      isMockProvider: intent.isMockProvider
+    });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// Google Drive Streaming Upload Handler (Super Admin only - streams bytes to Google Drive v3 Resumable Upload)
+// Google Drive Streaming Upload Handler (Legacy fallback / server-proxied stream)
 const handleGoogleDriveUploadStream = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   let createdDriveFileId: string | null = null;
   const uploadId = String(req.query.uploadId || '').trim();
@@ -4038,7 +4070,6 @@ const handleGoogleDriveUploadStream = async (req: AuthenticatedRequest, res: Res
     return;
   }
 
-  // 1. Atomic claim transition from PENDING to UPLOADING with Super Admin authorization
   const isSuperAdmin = req.user?.role === 'SUPER_ADMIN';
   const claimResult = await claimUploadIntent(uploadId, req.user!.id, isSuperAdmin);
   if (!claimResult.success) {
@@ -4055,13 +4086,11 @@ const handleGoogleDriveUploadStream = async (req: AuthenticatedRequest, res: Res
     const driveConfig = getGoogleDriveConfig();
 
     if (driveConfig.configured) {
-      // 1. Resolve pending destination folder
       const pendingFolderId = await resolveDestinationFolderId(
         intent.media_category as any,
         'PENDING'
       );
 
-      // 2. Initiate resumable upload with Google Drive API v3
       const filename = intent.storage_key.split('/').pop() || `${intent.id}.mp4`;
       const uploadUri = await initiateResumableDriveUpload({
         filename,
@@ -4070,7 +4099,6 @@ const handleGoogleDriveUploadStream = async (req: AuthenticatedRequest, res: Res
         folderId: pendingFolderId
       });
 
-      // 3. Stream incoming request body directly to Google Drive
       const uploadResult = await uploadStreamToDrive({
         uploadUri,
         stream: req,
@@ -4079,8 +4107,6 @@ const handleGoogleDriveUploadStream = async (req: AuthenticatedRequest, res: Res
       });
 
       createdDriveFileId = uploadResult.id;
-
-      // 4. Update intent with authoritative Google Drive File ID (kept in UPLOADING until /upload-complete finalizes metadata)
       intent.storage_key = uploadResult.id;
       intent.storage_provider = 'GOOGLE_DRIVE';
       await updateUploadIntentStorageKey(uploadId, uploadResult.id, 'GOOGLE_DRIVE');
@@ -4094,7 +4120,6 @@ const handleGoogleDriveUploadStream = async (req: AuthenticatedRequest, res: Res
       return;
     }
 
-    // Simulated fallback in local development or test environment only
     if (process.env.NODE_ENV === 'production') {
       await failUploadIntent(uploadId, 'GOOGLE_DRIVE_NOT_CONFIGURED');
       res.status(503).json({ error: 'Google Drive cloud storage is not configured in production.' });
@@ -4110,7 +4135,6 @@ const handleGoogleDriveUploadStream = async (req: AuthenticatedRequest, res: Res
       simulated: true
     });
   } catch (err: any) {
-    // Failure & abort handling: Clean up partial storage file and mark intent as FAILED
     if (createdDriveFileId) {
       deleteDriveFile(createdDriveFileId).catch((cleanupErr) => {
         console.warn(`[GoogleDriveStorage] Notice: Failed to cleanup partial file ${createdDriveFileId}:`, cleanupErr?.message);
@@ -4127,11 +4151,132 @@ const handleGoogleDriveUploadStream = async (req: AuthenticatedRequest, res: Res
 app.post('/api/media/drive-upload', requireSuperAdminOnly, handleGoogleDriveUploadStream);
 app.put('/api/media/drive-upload', requireSuperAdminOnly, handleGoogleDriveUploadStream);
 
-// Confirm Upload Completion (Super Admin only - verifies file in Google Drive before persisting)
-app.post('/api/media/upload-complete', requireSuperAdminOnly, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+// Resume / Query Active Upload Session Endpoint (Ownership protected)
+app.get('/api/media/upload-session/:uploadId', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    const uploadId = req.params.uploadId;
+    if (!uploadId) {
+      res.status(400).json({ error: 'uploadId parameter is required.' });
+      return;
+    }
+
+    const intent = await getUploadIntentById(uploadId);
+    if (!intent) {
+      res.status(404).json({ error: 'Upload intent not found.' });
+      return;
+    }
+
+    const isSuperAdmin = req.user?.role === 'SUPER_ADMIN';
+    if (intent.user_id !== req.user.id && !isSuperAdmin) {
+      res.status(403).json({ error: 'Access denied: You do not own this upload session.' });
+      return;
+    }
+
+    if (intent.status === 'COMPLETED') {
+      res.json({
+        status: 'COMPLETED',
+        completed: true,
+        bytesUploaded: intent.expected_file_size,
+        storageKey: intent.storage_key
+      });
+      return;
+    }
+
+    if (intent.status === 'FAILED') {
+      res.status(409).json({
+        status: 'FAILED',
+        completed: false,
+        error: intent.failure_reason || 'This upload session has failed.'
+      });
+      return;
+    }
+
+    const expiresAtMs = new Date(intent.expires_at).getTime();
+    if (Date.now() > expiresAtMs || intent.status === 'EXPIRED') {
+      res.status(400).json({ error: 'Upload session has expired. Please create a new upload intent.' });
+      return;
+    }
+
+    // Google Drive direct resumable session
+    if (intent.session_uri_enc) {
+      try {
+        const sessionUri = decryptSessionUri(intent.session_uri_enc);
+        const offset = await queryDriveUploadOffset(sessionUri, intent.expected_file_size);
+        res.json({
+          status: intent.status,
+          uploadUrl: sessionUri,
+          bytesUploaded: offset.bytesUploaded,
+          completed: offset.completed,
+          expectedSizeBytes: intent.expected_file_size
+        });
+        return;
+      } catch (decryptErr: any) {
+        console.error('[UploadSession] Failed to decrypt session URI:', decryptErr.message);
+      }
+    }
+
+    // Simulated mock provider
+    res.json({
+      status: intent.status,
+      uploadUrl: `/api/media/upload-direct/${intent.id}`,
+      bytesUploaded: 0,
+      completed: false,
+      expectedSizeBytes: intent.expected_file_size,
+      isMockProvider: true
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to query upload session.' });
+  }
+});
+
+// Abort & Clean Up Upload Session Endpoint (Ownership protected)
+app.post('/api/media/upload-abort/:uploadId', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    const uploadId = req.params.uploadId;
+    if (!uploadId) {
+      res.status(400).json({ error: 'uploadId parameter is required.' });
+      return;
+    }
+
+    const intent = await getUploadIntentById(uploadId);
+    if (!intent) {
+      res.status(404).json({ error: 'Upload intent not found.' });
+      return;
+    }
+
+    const isSuperAdmin = req.user?.role === 'SUPER_ADMIN';
+    if (intent.user_id !== req.user.id && !isSuperAdmin) {
+      res.status(403).json({ error: 'Access denied: You do not own this upload session.' });
+      return;
+    }
+
+    if (intent.status === 'COMPLETED') {
+      res.status(409).json({ error: 'Cannot abort: Upload is already completed.' });
+      return;
+    }
+
+    // Clean up Google Drive file if created
+    let abortReason = 'USER_ABORTED';
+    if (intent.storage_key && intent.storage_provider === 'GOOGLE_DRIVE') {
+      const deleted = await deleteDriveFile(intent.storage_key);
+      if (!deleted) {
+        abortReason = 'USER_ABORTED (CLEANUP_FAILED)';
+      }
+    }
+
+    await failUploadIntent(uploadId, abortReason);
+    res.json({ success: true, message: 'Upload session aborted and cleaned up successfully.' });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to abort upload session.' });
+  }
+});
+
+// Confirm Upload Completion (Authenticates owner, verifies exact size, MD5 & magic bytes in Google Drive before persisting)
+app.post('/api/media/upload-complete', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     const {
       uploadId,
+      fileId,
       title,
       summary,
       thumbnail,
@@ -4145,7 +4290,12 @@ app.post('/api/media/upload-complete', requireSuperAdminOnly, async (req: Authen
       guest,
       guest_title,
       published_date,
-      status
+      status,
+      purpose,
+      clientName,
+      clientRole,
+      location,
+      clientChecksum
     } = req.body;
 
     if (!uploadId) {
@@ -4164,14 +4314,23 @@ app.post('/api/media/upload-complete', requireSuperAdminOnly, async (req: Authen
       return;
     }
 
-    // 2. Ownership verification: intent creator must match current Super Admin
-    if (intent.user_id !== req.user.id && req.user.role !== 'SUPER_ADMIN') {
+    const isSuperAdmin = req.user?.role === 'SUPER_ADMIN';
+
+    // 2. Ownership verification: intent creator or Super Admin
+    if (intent.user_id !== req.user.id && !isSuperAdmin) {
       res.status(403).json({ error: 'Unauthorized: You do not own this upload intent.' });
       return;
     }
 
+    // Super Admin privilege check for Broadcasts and Programs
+    const resolvedPurpose = String(purpose || (type === 'FEATURED_TESTIMONIAL_VIDEO' ? 'TESTIMONIAL' : 'BROADCAST')).toUpperCase();
+    if (resolvedPurpose !== 'TESTIMONIAL' && !isSuperAdmin) {
+      res.status(403).json({ error: 'Unauthorized: Only Super Admin can publish broadcasts or academy videos.' });
+      return;
+    }
+
     // 3. Duplicate completion protection
-    if (intent.status === 'COMPLETED') {
+    if (intent.status === 'COMPLETED' && intent.verified_checksum) {
       res.status(409).json({ error: 'This upload has already been verified and completed.' });
       return;
     }
@@ -4183,27 +4342,45 @@ app.post('/api/media/upload-complete', requireSuperAdminOnly, async (req: Authen
       return;
     }
 
-    // 5. Authoritative storage verification via Google Drive API (or simulated fallback)
+    // 5. Authoritative storage verification: exact size, MD5 checksum, container magic bytes
+    const actualStorageKey = String(fileId || intent.storage_key).trim();
     const verification = await verifyObjectInStorage(
-      intent.storage_key,
+      actualStorageKey,
       intent.expected_mime_type,
-      intent.expected_file_size
+      intent.expected_file_size,
+      {
+        expectedMd5: intent.client_checksum || clientChecksum,
+        mediaCategory: intent.media_category as any
+      }
     );
 
     if (!verification.verified) {
+      // Clean up orphaned storage entity upon verification failure
+      const deleted = await deleteDriveFile(actualStorageKey);
+      const failReason = deleted
+        ? (verification.error || 'STORAGE_VERIFICATION_FAILED')
+        : `${verification.error || 'STORAGE_VERIFICATION_FAILED'} (CLEANUP_FAILED)`;
+      await failUploadIntent(uploadId, failReason);
       res.status(400).json({ error: verification.error || 'Failed to verify object in Google Drive.' });
       return;
     }
 
+    // If fileId differs from original storageKey, update the intent record
+    if (actualStorageKey !== intent.storage_key) {
+      await updateUploadIntentStorageKey(uploadId, actualStorageKey, intent.storage_provider || 'GOOGLE_DRIVE');
+      intent.storage_key = actualStorageKey;
+    }
+
     // 6. Move file to published folder if Google Drive is configured
     const driveConfig = getGoogleDriveConfig();
-    if (driveConfig.configured && status !== 'DRAFT') {
+    const shouldPublishNow = isSuperAdmin && status !== 'DRAFT';
+    if (driveConfig.configured && shouldPublishNow) {
       try {
         const publishedFolderId = await resolveDestinationFolderId(
           intent.media_category as any,
           'PUBLISHED'
         );
-        await moveDriveFile(intent.storage_key, publishedFolderId);
+        await moveDriveFile(actualStorageKey, publishedFolderId);
       } catch (err: any) {
         console.warn('[GoogleDrive] Notice: could not move file to published folder:', err.message);
       }
@@ -4211,50 +4388,109 @@ app.post('/api/media/upload-complete', requireSuperAdminOnly, async (req: Authen
 
     const actualSize = verification.actualSizeBytes || intent.expected_file_size;
     const actualMime = verification.actualMimeType || intent.expected_mime_type;
-
-    // 7. Persist to media_items
     const nowIso = new Date().toISOString();
-    const mediaItemStatus = status === 'DRAFT' ? 'DRAFT' : 'PUBLISHED';
     const mediaId = "media_" + Date.now() + "_" + crypto.randomBytes(3).toString('hex');
     const streamUrl = `/api/media/${mediaId}/stream`;
 
-    await createMedia({
-      id: mediaId,
-      title: title.trim(),
-      summary: summary?.trim() || '',
-      video_url: intent.media_category === 'VIDEO' ? streamUrl : '',
-      audio_url: intent.media_category === 'AUDIO' ? streamUrl : '',
-      media_url: streamUrl,
-      thumbnail: thumbnail?.trim() || '',
-      type: type || (intent.media_category === 'AUDIO' ? 'PODCAST' : 'MASTERCLASS'),
-      category: category?.trim() || 'Real Estate Intelligence',
-      duration: duration?.trim() || '15:00',
-      tags: tags ? (Array.isArray(tags) ? JSON.stringify(tags) : String(tags)) : null,
-      episode_title: episode_title?.trim() || null,
-      episode_number: episode_number ? Number(episode_number) : null,
-      host: host?.trim() || req.user?.name || 'Swamy Reddy Javidi',
-      guest: guest?.trim() || null,
-      guest_title: guest_title?.trim() || null,
-      published_date: published_date || (mediaItemStatus === 'PUBLISHED' ? nowIso : null),
-      status: mediaItemStatus,
-      file_size: actualSize,
-      mime_type: actualMime,
-      storage_provider: intent.storage_provider || 'GOOGLE_DRIVE',
-      storage_key: intent.storage_key,
-      author_id: req.user.id,
-      author_name: req.user.name || 'Swamy Reddy Javidi'
-    });
+    // 7. Persist to media_items based on purpose
+    if (resolvedPurpose === 'TESTIMONIAL') {
+      const testimonialStatus = isSuperAdmin ? 'PUBLISHED' : 'PENDING_APPROVAL';
+      const resolvedClientName = String(clientName || req.user?.name || 'Community Member').trim();
+      const resolvedClientRole = String(clientRole || req.user?.role || 'Buyer').trim();
+      const resolvedLocation = String(location || 'Hyderabad').trim();
 
-    // 8. Mark intent as COMPLETED
-    await updateUploadIntentStatus(uploadId, 'COMPLETED', nowIso);
+      await createMedia({
+        id: mediaId,
+        title: title.trim(),
+        summary: (summary || '').trim(),
+        video_url: streamUrl,
+        media_url: streamUrl,
+        thumbnail: thumbnail?.trim() || 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=800&q=80',
+        type: 'FEATURED_TESTIMONIAL_VIDEO',
+        category: resolvedClientRole,
+        duration: duration?.trim() || '3:45',
+        tags: JSON.stringify({
+          clientName: resolvedClientName,
+          clientRole: resolvedClientRole,
+          location: resolvedLocation,
+          storageKey: actualStorageKey,
+          fileSizeBytes: actualSize
+        }),
+        author_id: req.user.id,
+        author_name: resolvedClientName,
+        status: testimonialStatus,
+        published_date: testimonialStatus === 'PUBLISHED' ? nowIso : null,
+        content_type: 'VIDEO',
+        file_size: actualSize,
+        mime_type: actualMime,
+        storage_provider: intent.storage_provider || 'GOOGLE_DRIVE',
+        storage_key: actualStorageKey
+      });
+    } else if (resolvedPurpose === 'PROGRAM') {
+      await createMedia({
+        id: mediaId,
+        title: title.trim(),
+        summary: (summary || '').trim(),
+        video_url: streamUrl,
+        media_url: streamUrl,
+        thumbnail: thumbnail?.trim() || 'https://images.unsplash.com/photo-1516321318423-f06f85e504b3?auto=format&fit=crop&w=800&q=80',
+        type: 'PROGRAM_ACADEMY_VIDEO',
+        category: category?.trim() || 'Academy',
+        duration: duration?.trim() || '15:00',
+        tags: tags ? (Array.isArray(tags) ? JSON.stringify(tags) : String(tags)) : null,
+        author_id: req.user.id,
+        author_name: req.user.name || 'Swamy Reddy Javidi',
+        status: 'PUBLISHED',
+        published_date: nowIso,
+        content_type: 'VIDEO',
+        file_size: actualSize,
+        mime_type: actualMime,
+        storage_provider: intent.storage_provider || 'GOOGLE_DRIVE',
+        storage_key: actualStorageKey
+      });
+    } else {
+      // Default Broadcast / Masterclass
+      const mediaItemStatus = status === 'DRAFT' ? 'DRAFT' : 'PUBLISHED';
+      await createMedia({
+        id: mediaId,
+        title: title.trim(),
+        summary: summary?.trim() || '',
+        video_url: intent.media_category === 'VIDEO' ? streamUrl : '',
+        audio_url: intent.media_category === 'AUDIO' ? streamUrl : '',
+        media_url: streamUrl,
+        thumbnail: thumbnail?.trim() || '',
+        type: type || (intent.media_category === 'AUDIO' ? 'PODCAST' : 'MASTERCLASS'),
+        category: category?.trim() || 'Real Estate Intelligence',
+        duration: duration?.trim() || '15:00',
+        tags: tags ? (Array.isArray(tags) ? JSON.stringify(tags) : String(tags)) : null,
+        episode_title: episode_title?.trim() || null,
+        episode_number: episode_number ? Number(episode_number) : null,
+        host: host?.trim() || req.user?.name || 'Swamy Reddy Javidi',
+        guest: guest?.trim() || null,
+        guest_title: guest_title?.trim() || null,
+        published_date: published_date || (mediaItemStatus === 'PUBLISHED' ? nowIso : null),
+        status: mediaItemStatus,
+        file_size: actualSize,
+        mime_type: actualMime,
+        storage_provider: intent.storage_provider || 'GOOGLE_DRIVE',
+        storage_key: actualStorageKey,
+        author_id: req.user.id,
+        author_name: req.user.name || 'Swamy Reddy Javidi'
+      });
+    }
+
+    // 8. Mark intent as COMPLETED with verified checksum and magic bytes audit
+    await finalizeUploadIntent(uploadId, verification.md5Checksum, verification.magicBytesVerified);
 
     res.status(201).json({
       success: true,
       mediaId,
       mediaUrl: streamUrl,
-      storageKey: intent.storage_key,
+      storageKey: actualStorageKey,
       fileSize: actualSize,
-      mimeType: actualMime
+      mimeType: actualMime,
+      md5Checksum: verification.md5Checksum,
+      magicBytesVerified: verification.magicBytesVerified
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -4270,7 +4506,6 @@ const handleDirectMediaUpload = async (req: AuthenticatedRequest, res: Response)
   }
 
   // 1. Atomic state transition from PENDING to UPLOADING with ownership check
-  // Guaranteed atomic: only one concurrent transfer can claim the intent; rejects replays with 409
   const isSuperAdmin = req.user?.role === 'SUPER_ADMIN';
   const claimResult = await claimUploadIntent(uploadId, req.user!.id, isSuperAdmin);
   if (!claimResult.success) {
@@ -4284,7 +4519,7 @@ const handleDirectMediaUpload = async (req: AuthenticatedRequest, res: Response)
   const intent = claimResult.intent!;
 
   // 2. Strict request payload size validation
-  const maxAllowed = Math.min(Number(intent.expected_file_size || 700 * 1024 * 1024), 700 * 1024 * 1024);
+  const maxAllowed = Math.min(Number(intent.expected_file_size || DRIVE_STORAGE_LIMITS.MAX_VIDEO_SIZE_BYTES), DRIVE_STORAGE_LIMITS.MAX_VIDEO_SIZE_BYTES);
   const headerLength = Number(req.headers['content-length']);
   if (headerLength && headerLength > maxAllowed) {
     await failUploadIntent(uploadId, 'PAYLOAD_TOO_LARGE');
@@ -4293,6 +4528,23 @@ const handleDirectMediaUpload = async (req: AuthenticatedRequest, res: Response)
       code: 'PAYLOAD_TOO_LARGE'
     });
     return;
+  }
+
+  // Content-Range support for chunked upload simulation
+  const contentRange = req.headers['content-range'];
+  let rangeStart = 0;
+  let rangeEnd = headerLength ? headerLength - 1 : 0;
+  let totalBytes = intent.expected_file_size;
+
+  if (contentRange) {
+    const rangeMatch = String(contentRange).match(/bytes (\d+)-(\d+)\/(\d+|\*)/);
+    if (rangeMatch) {
+      rangeStart = parseInt(rangeMatch[1], 10);
+      rangeEnd = parseInt(rangeMatch[2], 10);
+      if (rangeMatch[3] !== '*') {
+        totalBytes = parseInt(rangeMatch[3], 10);
+      }
+    }
   }
 
   // 3. Zero-buffer stream consumption with lifecycle state management
@@ -4313,9 +4565,10 @@ const handleDirectMediaUpload = async (req: AuthenticatedRequest, res: Response)
   req.on('data', (chunk: Buffer) => {
     if (aborted) return;
     bytesReceived += chunk.length;
+
     if (bytesReceived > maxAllowed) {
       aborted = true;
-      req.destroy();
+      req.pause();
       failUploadIntent(uploadId, 'STREAM_OVERSIZED').catch(() => {});
       if (!res.headersSent) {
         res.status(413).json({
@@ -4329,12 +4582,25 @@ const handleDirectMediaUpload = async (req: AuthenticatedRequest, res: Response)
   req.on('end', async () => {
     if (aborted || res.headersSent) return;
     try {
-      // Transition to COMPLETED only after successful transfer
+      // If chunked and not finished, return HTTP 308 Resume Incomplete
+      const currentByteCount = rangeStart + bytesReceived;
+      if (contentRange && currentByteCount < totalBytes) {
+        res.status(308).set({
+          'Range': `bytes=0-${currentByteCount - 1}`
+        }).json({
+          incomplete: true,
+          bytesReceived: currentByteCount,
+          totalBytes
+        });
+        return;
+      }
+
+      // Transition to COMPLETED only after full transfer
       await finalizeUploadIntent(uploadId);
       res.status(200).json({
         success: true,
         uploadId,
-        bytesReceived,
+        bytesReceived: currentByteCount,
         message: 'Direct upload verified and accepted.'
       });
     } catch {
@@ -4364,6 +4630,373 @@ const handleDirectMediaUpload = async (req: AuthenticatedRequest, res: Response)
 
 app.put('/api/media/upload-direct/:uploadId', requireAuth, handleDirectMediaUpload);
 app.post('/api/media/upload-direct/:uploadId', requireAuth, handleDirectMediaUpload);
+
+function verifyCronSecret(authHeader?: string): boolean {
+  const secret = process.env.CRON_SECRET?.trim();
+  if (!secret) return false;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice(7).trim();
+  if (!token) return false;
+  const secretBuf = Buffer.from(secret);
+  const tokenBuf = Buffer.from(token);
+  if (secretBuf.length !== tokenBuf.length) return false;
+  return crypto.timingSafeEqual(secretBuf, tokenBuf);
+}
+
+/**
+ * Strict Trusted-Origin policy for administrative operations.
+ * Allows:
+ * - Production domain: psbysrj01.vercel.app
+ * - Legitimate project preview deployments: psbysrj01-*.vercel.app
+ * - Localhost and loopback addresses (127.0.0.1, [::1]) on any port
+ * - Explicit APP_URL / VERCEL_URL if configured
+ * Rejects:
+ * - Arbitrary third-party domains (e.g., evil.com)
+ * - Arbitrary foreign Vercel domains (e.g., attacker.vercel.app, evil-site.vercel.app)
+ */
+function isTrustedOrigin(originOrUrl: string | undefined, hostHeader?: string): boolean {
+  if (!originOrUrl || typeof originOrUrl !== 'string') return false;
+  try {
+    const parsed = new URL(originOrUrl);
+    const hostname = parsed.hostname.toLowerCase();
+    const protocol = parsed.protocol;
+
+    // 1. Localhost / Loopback development & testing
+    if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]') {
+      return protocol === 'http:' || protocol === 'https:';
+    }
+
+    // Must use HTTPS in non-local environments
+    if (protocol !== 'https:') {
+      return false;
+    }
+
+    // 2. Authoritative Production Domain
+    if (hostname === 'psbysrj01.vercel.app') {
+      return true;
+    }
+
+    // 3. Legitimate Vercel Preview Deployments for psbysrj01
+    // Matches psbysrj01-<branch-or-hash>-<team-slug>.vercel.app, NOT arbitrary-domain.vercel.app
+    if (/^psbysrj01-[a-z0-9-]+(?:\.[a-z0-9-]+)*\.vercel\.app$/i.test(hostname)) {
+      return true;
+    }
+
+    // 4. Configured Environment URLs (if set)
+    const appUrl = process.env.APP_URL?.trim();
+    if (appUrl) {
+      try {
+        if (new URL(appUrl).hostname.toLowerCase() === hostname) return true;
+      } catch {}
+    }
+    const vercelUrl = process.env.VERCEL_URL?.trim();
+    if (vercelUrl) {
+      try {
+        const vercelHost = vercelUrl.includes('://') ? new URL(vercelUrl).hostname.toLowerCase() : vercelUrl.toLowerCase();
+        if (vercelHost === hostname) return true;
+      } catch {}
+    }
+
+    // 5. If host header is provided and matches same-host exactly (e.g. custom domain)
+    if (hostHeader) {
+      const cleanHost = hostHeader.split(':')[0].toLowerCase();
+      if (cleanHost === hostname && (cleanHost === 'psbysrj01.vercel.app' || /^psbysrj01-.*\.vercel\.app$/.test(cleanHost))) {
+        return true;
+      }
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates CSRF origin/referer for state-mutating manual administrative operations.
+ * Must match trusted application origin.
+ * Custom headers (e.g. X-PS-Action, X-Requested-With) NEVER independently establish same-origin.
+ */
+function validateCsrfOrigin(req: Request): boolean {
+  const host = (req.headers['x-forwarded-host'] || req.headers.host) as string | undefined;
+  const origin = req.headers.origin as string | undefined;
+  const referer = req.headers.referer as string | undefined;
+
+  // Origin takes precedence
+  if (origin) {
+    return isTrustedOrigin(origin, host);
+  }
+
+  // Fallback to Referer only if Origin is absent
+  if (referer) {
+    return isTrustedOrigin(referer, host);
+  }
+
+  // If neither Origin nor Referer is present, fail closed!
+  return false;
+}
+
+interface CleanupExecutionResult {
+  success: boolean;
+  dryRun: boolean;
+  scannedCount: number;
+  cleanedCount: number;
+  failedCount: number;
+  cleanedIds: string[];
+  failedIds: string[];
+  batchesProcessed: number;
+  hasMore: boolean;
+  lockLost?: boolean;
+  continuationStatus: 'COMPLETED' | 'CONTINUATION_SCHEDULED_NEXT_CYCLE' | 'HALTED_LOCK_LOST';
+}
+
+/**
+ * Safe, bounded cleanup continuation processor with lease renewal.
+ * Processes batches until either all items are cleaned or the 20-second execution budget is reached.
+ * Guaranteed: Never exceeds Vercel 30-second execution ceiling.
+ * Guaranteed: Safely halts if distributed lock cannot be renewed or is lost.
+ */
+export async function executeCleanupWithContinuation(
+  isDryRun: boolean,
+  staleMinutes: number,
+  batchLimit: number,
+  lockHandle?: DistributedLockHandle | null
+): Promise<CleanupExecutionResult> {
+  const startTime = Date.now();
+  const MAX_EXECUTION_BUDGET_MS = 20_000; // 20-second execution ceiling
+  let totalScanned = 0;
+  let totalCleaned = 0;
+  let totalFailed = 0;
+  const cleanedIds: string[] = [];
+  const failedIds: string[] = [];
+  let batchesProcessed = 0;
+  let hasMore = false;
+  let lockLost = false;
+
+  while (Date.now() - startTime < MAX_EXECUTION_BUDGET_MS) {
+    // If lockHandle is present, ensure lease is renewed for another 60 seconds
+    if (lockHandle) {
+      try {
+        const renewed = await renewDistributedLock(lockHandle, 60);
+        if (!renewed) {
+          console.warn('[CronCleanup] Lost distributed lock during execution. Halting cleanup safely.');
+          lockLost = true;
+          hasMore = true;
+          break;
+        }
+      } catch (lockErr: any) {
+        console.warn(`[CronCleanup] Lock renewal error: ${lockErr.message}. Halting cleanup safely.`);
+        lockLost = true;
+        hasMore = true;
+        break;
+      }
+    }
+
+    const staleIntents = await getStaleUploadIntents(staleMinutes, batchLimit);
+    if (!staleIntents || staleIntents.length === 0) {
+      hasMore = false;
+      break;
+    }
+
+    batchesProcessed++;
+    totalScanned += staleIntents.length;
+
+    for (const item of staleIntents) {
+      if (Date.now() - startTime >= MAX_EXECUTION_BUDGET_MS) {
+        hasMore = true;
+        break;
+      }
+
+      if (isDryRun) {
+        totalCleaned++;
+        cleanedIds.push(item.id);
+        continue;
+      }
+
+      // Deletion Safety Guard 1: Never delete files for COMPLETED or finalized intents
+      if (item.status === 'COMPLETED' || item.completed_at) {
+        continue;
+      }
+
+      // Deletion Safety Guard 2: Never delete files referenced by any published or live media item
+      if (item.storage_key && item.storage_provider === 'GOOGLE_DRIVE') {
+        const inUse = await isStorageKeyInUse(item.storage_key);
+        if (inUse) {
+          console.warn(`[CronCleanup] Safety guard: storageKey ${item.storage_key} is referenced by an active media item. Skipping deletion.`);
+          await failUploadIntent(item.id, 'SKIPPED_ACTIVE_MEDIA_REFERENCE');
+          totalCleaned++;
+          cleanedIds.push(item.id);
+          continue;
+        }
+
+        const deleted = await deleteDriveFile(item.storage_key);
+        if (deleted) {
+          await failUploadIntent(item.id, 'STALE_UPLOAD_CLEANUP');
+          totalCleaned++;
+          cleanedIds.push(item.id);
+        } else {
+          console.warn(`[CronCleanup] Notice: failed to delete stale file ${item.storage_key} for intent ${item.id}`);
+          await failUploadIntent(item.id, 'CLEANUP_DRIVE_DELETE_FAILED');
+          totalFailed++;
+          failedIds.push(item.id);
+        }
+      } else {
+        await failUploadIntent(item.id, 'STALE_UPLOAD_CLEANUP');
+        totalCleaned++;
+        cleanedIds.push(item.id);
+      }
+    }
+
+    if (staleIntents.length < batchLimit) {
+      hasMore = false;
+      break;
+    }
+  }
+
+  // Quick check if further backlog remains for subsequent cycles (only if not already halted due to lock loss)
+  if (!hasMore && !lockLost) {
+    const remaining = await getStaleUploadIntents(staleMinutes, 1);
+    hasMore = remaining.length > 0;
+  }
+
+  return {
+    success: !lockLost,
+    dryRun: isDryRun,
+    scannedCount: totalScanned,
+    cleanedCount: totalCleaned,
+    failedCount: totalFailed,
+    cleanedIds,
+    failedIds,
+    batchesProcessed,
+    hasMore,
+    lockLost,
+    continuationStatus: lockLost
+      ? 'HALTED_LOCK_LOST'
+      : (hasMore ? 'CONTINUATION_SCHEDULED_NEXT_CYCLE' : 'COMPLETED')
+  };
+}
+
+// ----------------------------------------------------------------------------
+// 1. Scheduled Vercel Cron Endpoint (HTTP GET)
+// ----------------------------------------------------------------------------
+app.get('/api/cron/cleanup-stale-uploads', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    // Strictly require Authorization: Bearer <CRON_SECRET>
+    const isCronAuthorized = verifyCronSecret(req.headers.authorization);
+    if (!isCronAuthorized) {
+      // Ordinary Super Admin session cookies are strictly REJECTED on GET
+      res.status(401).json({ error: 'Unauthorized: Valid CRON_SECRET Bearer token required for scheduled execution.' });
+      return;
+    }
+
+    // Acquire atomic distributed lease (Upstash Redis or Postgres lease, 60s expiration)
+    let lockHandle: DistributedLockHandle | null = null;
+    try {
+      lockHandle = await acquireDistributedLock('cleanup_stale_uploads', 60);
+    } catch (lockErr: any) {
+      res.status(503).json({
+        error: `Distributed lock service unavailable: ${lockErr.message}`,
+        code: lockErr.code || 'LOCK_SERVICE_UNAVAILABLE'
+      });
+      return;
+    }
+
+    if (!lockHandle) {
+      res.status(409).json({
+        error: 'Cleanup job is already in progress on another serverless instance.',
+        code: 'CLEANUP_ALREADY_IN_PROGRESS'
+      });
+      return;
+    }
+
+    try {
+      const isDryRun = req.query.dryRun === 'true';
+      const staleMinutes = Math.max(Number(req.query.staleMinutes) || 120, 5); // Minimum 5 mins
+      const batchLimit = Math.min(Math.max(Number(req.query.limit) || 25, 1), 100); // 1-100 items
+
+      const result = await executeCleanupWithContinuation(isDryRun, staleMinutes, batchLimit, lockHandle);
+      res.json(result);
+    } finally {
+      if (lockHandle) {
+        await releaseDistributedLock(lockHandle);
+      }
+    }
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to cleanup stale uploads.' });
+  }
+});
+
+// ----------------------------------------------------------------------------
+// 2. Manual Super Admin Cleanup Operation (HTTP POST)
+// ----------------------------------------------------------------------------
+app.post('/api/cron/cleanup-stale-uploads', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    // Strictly require authenticated SUPER_ADMIN role (no regular users, no developers)
+    if (req.user?.role !== 'SUPER_ADMIN') {
+      res.status(403).json({ error: 'Access denied: Only Super Admin can manually trigger stale uploads cleanup.' });
+      return;
+    }
+
+    // Strictly enforce CSRF / Origin validation
+    if (!validateCsrfOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected (CSRF defense).' });
+      return;
+    }
+
+    // Acquire atomic distributed lease
+    let lockHandle: DistributedLockHandle | null = null;
+    try {
+      lockHandle = await acquireDistributedLock('cleanup_stale_uploads', 60);
+    } catch (lockErr: any) {
+      res.status(503).json({
+        error: `Distributed lock service unavailable: ${lockErr.message}`,
+        code: lockErr.code || 'LOCK_SERVICE_UNAVAILABLE'
+      });
+      return;
+    }
+
+    if (!lockHandle) {
+      res.status(409).json({
+        error: 'Cleanup job is already in progress on another serverless instance.',
+        code: 'CLEANUP_ALREADY_IN_PROGRESS'
+      });
+      return;
+    }
+
+    try {
+      const isDryRun = req.query.dryRun === 'true';
+      const staleMinutes = Math.max(Number(req.query.staleMinutes) || 120, 5);
+      const batchLimit = Math.min(Math.max(Number(req.query.limit) || 25, 1), 100);
+
+      const result = await executeCleanupWithContinuation(isDryRun, staleMinutes, batchLimit, lockHandle);
+
+      // Audit Log: Record manual execution (zero secrets logged)
+      await createAuditLog({
+        actorId: req.user.id,
+        actorEmail: req.user.email,
+        actorRole: 'SUPER_ADMIN',
+        action: 'MANUAL_STALE_UPLOADS_CLEANUP',
+        targetId: 'cron_cleanup',
+        targetEmail: 'system@propertystudio.org',
+        details: {
+          dryRun: isDryRun,
+          scannedCount: result.scannedCount,
+          cleanedCount: result.cleanedCount,
+          failedCount: result.failedCount,
+          batchesProcessed: result.batchesProcessed,
+          hasMore: result.hasMore
+        }
+      });
+
+      res.json(result);
+    } finally {
+      if (lockHandle) {
+        await releaseDistributedLock(lockHandle);
+      }
+    }
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Failed to cleanup stale uploads.' });
+  }
+});
 
 // Secure Media Stream / Delivery URL endpoint with HTTP Range Seeking support
 app.get('/api/media/:id/stream', async (req: AuthenticatedRequest, res: Response): Promise<void> => {

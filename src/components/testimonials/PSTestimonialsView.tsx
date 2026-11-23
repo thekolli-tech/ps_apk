@@ -21,8 +21,10 @@ import {
   Trash2,
   Sparkles,
   Clock,
+  AlertTriangle,
   Check
 } from 'lucide-react';
+import { uploadFileDirectly } from '../../lib/directUploadService';
 
 export interface Testimonial {
   id: string;
@@ -55,64 +57,6 @@ export interface VideoTestimonial {
 
 // 700MB Maximum Allowed Video Size
 const MAX_TESTIMONIAL_VIDEO_SIZE_BYTES = 700 * 1024 * 1024; // 700 MB
-
-const IDB_NAME = 'ps_testimonial_videos';
-const IDB_STORE = 'videos';
-
-function openTestimonialVideoDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof window === 'undefined' || !window.indexedDB) {
-      return reject(new Error('IndexedDB not supported'));
-    }
-    const req = window.indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        db.createObjectStore(IDB_STORE);
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function saveTestimonialVideoBlob(id: string, blob: Blob): Promise<void> {
-  try {
-    const db = await openTestimonialVideoDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).put(blob, id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {}
-}
-
-async function loadTestimonialVideoBlob(id: string): Promise<Blob | null> {
-  try {
-    const db = await openTestimonialVideoDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const req = tx.objectStore(IDB_STORE).get(id);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(tx.error);
-    });
-  } catch {
-    return null;
-  }
-}
-
-async function deleteTestimonialVideoBlob(id: string): Promise<void> {
-  try {
-    const db = await openTestimonialVideoDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {}
-}
 
 const INITIAL_TESTIMONIALS: Testimonial[] = [
   {
@@ -303,29 +247,11 @@ export const PSTestimonialsView: React.FC = () => {
     loadTextTestimonials();
   }, [isSuperAdmin]);
 
-  // When opening video modal, resolve local blob or remote url
+  // When opening video modal, resolve remote stream url
+  const [videoPlaybackError, setVideoPlaybackError] = useState(false);
   useEffect(() => {
-    let active = true;
-    let createdUrl: string | null = null;
-
-    if (activeModalVideo?.videoUrl) {
-      loadTestimonialVideoBlob(activeModalVideo.id).then(blob => {
-        if (!active) return;
-        if (blob) {
-          createdUrl = URL.createObjectURL(blob);
-          setActiveModalVideoSrc(createdUrl);
-        } else {
-          setActiveModalVideoSrc(activeModalVideo.videoUrl || null);
-        }
-      });
-    } else {
-      setActiveModalVideoSrc(null);
-    }
-
-    return () => {
-      active = false;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
-    };
+    setActiveModalVideoSrc(activeModalVideo?.videoUrl || null);
+    setVideoPlaybackError(false);
   }, [activeModalVideo]);
 
   // Direct video file processing
@@ -451,14 +377,28 @@ export const PSTestimonialsView: React.FC = () => {
       let finalFileSizeBytes: number | undefined = undefined;
 
       if (uploadMode === 'FILE' && selectedFile) {
-        await saveTestimonialVideoBlob(vidId, selectedFile);
-        setUploadProgress(65);
-        finalVideoUrl = filePreviewUrl || `/api/testimonials/video/${vidId}/video`;
-        finalFileName = selectedFile.name;
-        finalFileSizeBytes = selectedFile.size;
         if (!finalThumbnail) {
           finalThumbnail = 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=800&q=80';
         }
+        const uploadResult = await uploadFileDirectly({
+          file: selectedFile,
+          mediaCategory: 'VIDEO',
+          purpose: 'TESTIMONIAL',
+          title: videoTitle.trim(),
+          summary: videoSummary.trim(),
+          clientName: videoClientName.trim() || currentUser?.name || 'Verified Client',
+          clientRole: videoClientRole.trim() || 'Buyer',
+          location: videoLocation.trim() || 'Hyderabad',
+          duration: videoDuration.trim() || '3:45',
+          thumbnailUrl: finalThumbnail,
+          status: isSuperAdmin ? 'PUBLISHED' : 'PENDING_APPROVAL',
+          onProgress: (p) => {
+            setUploadProgress(p.percent);
+          }
+        });
+        finalVideoUrl = uploadResult.mediaUrl;
+        finalFileName = selectedFile.name;
+        finalFileSizeBytes = selectedFile.size;
       } else {
         finalVideoUrl = videoUrl.trim();
         const yt = parseYouTubeUrl(finalVideoUrl);
@@ -578,7 +518,6 @@ export const PSTestimonialsView: React.FC = () => {
     if (!window.confirm('Reject and delete this video testimonial?')) return;
 
     try {
-      await deleteTestimonialVideoBlob(id);
       const res = await fetch(`/api/testimonials/video/${id}`, {
         method: 'DELETE'
       });
@@ -605,7 +544,6 @@ export const PSTestimonialsView: React.FC = () => {
     if (!window.confirm('Are you sure you want to delete this featured video testimonial?')) return;
 
     try {
-      await deleteTestimonialVideoBlob(id);
       const res = await fetch(`/api/testimonials/video/${id}`, {
         method: 'DELETE'
       });
@@ -1760,14 +1698,36 @@ export const PSTestimonialsView: React.FC = () => {
                     />
                   );
                 }
-                return (
-                  <video
-                    src={activeModalVideoSrc || targetUrl}
-                    controls
-                    autoPlay
-                    className="w-full h-full object-contain"
-                  />
-                );
+                  if (videoPlaybackError || (targetUrl.startsWith('blob:') && !activeModalVideoSrc)) {
+                    return (
+                      <div className="flex flex-col items-center justify-center p-8 text-center bg-slate-900 rounded-xl text-white">
+                        <AlertTriangle className="w-10 h-10 text-amber-400 mb-3" />
+                        <h4 className="text-sm sm:text-base font-bold text-white mb-1">Video Testimonial Unavailable</h4>
+                        <p className="text-xs text-slate-300 max-w-md mb-4">
+                          This testimonial was recorded or stored locally in an earlier session and is no longer available on this device. Please submit a new video testimonial to enable persistent cloud streaming.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveModalVideo(null);
+                            setIsVideoModalOpen(true);
+                          }}
+                          className="px-4 py-2 bg-[#B49029] hover:bg-[#A99137] text-white text-xs font-bold rounded-lg transition-all cursor-pointer"
+                        >
+                          Submit New Video Testimonial
+                        </button>
+                      </div>
+                    );
+                  }
+                  return (
+                    <video
+                      src={activeModalVideoSrc || targetUrl}
+                      controls
+                      autoPlay
+                      className="w-full h-full object-contain"
+                      onError={() => setVideoPlaybackError(true)}
+                    />
+                  );
               })()}
             </div>
           </div>

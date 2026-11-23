@@ -16,8 +16,10 @@ import {
   UploadCloud,
   Film,
   FileCheck,
+  AlertTriangle,
   Link as LinkIcon
 } from 'lucide-react';
+import { uploadFileDirectly } from '../../lib/directUploadService';
 
 export interface ProgramCard {
   id: string;
@@ -38,65 +40,6 @@ export interface ProgramCard {
 
 // 700MB Maximum Allowed Video File Size
 const MAX_PROGRAM_VIDEO_SIZE_BYTES = 700 * 1024 * 1024; // 700 MB
-
-// Lightweight IndexedDB helper to cache and stream local uploaded videos permanently
-const IDB_NAME = 'ps_academy_videos';
-const IDB_STORE = 'videos';
-
-function openVideoDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof window === 'undefined' || !window.indexedDB) {
-      return reject(new Error('IndexedDB not supported'));
-    }
-    const req = window.indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        db.createObjectStore(IDB_STORE);
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function saveVideoBlob(id: string, blob: Blob): Promise<void> {
-  try {
-    const db = await openVideoDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).put(blob, id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {}
-}
-
-async function loadVideoBlob(id: string): Promise<Blob | null> {
-  try {
-    const db = await openVideoDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const req = tx.objectStore(IDB_STORE).get(id);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(tx.error);
-    });
-  } catch {
-    return null;
-  }
-}
-
-async function deleteVideoBlob(id: string): Promise<void> {
-  try {
-    const db = await openVideoDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {}
-}
 
 const PROGRAM_ARTICLES: ProgramCard[] = [
   {
@@ -290,29 +233,11 @@ export const ProgramsView: React.FC = () => {
     loadPrograms();
   }, []);
 
-  // When opening a video modal, resolve its stream (from IndexedDB or URL)
+  // When opening a video modal, resolve its stream URL
+  const [videoPlaybackError, setVideoPlaybackError] = useState(false);
   useEffect(() => {
-    let active = true;
-    let createdUrl: string | null = null;
-
-    if (activeModalArticle?.videoUrl) {
-      loadVideoBlob(activeModalArticle.id).then(blob => {
-        if (!active) return;
-        if (blob) {
-          createdUrl = URL.createObjectURL(blob);
-          setActiveModalVideoSrc(createdUrl);
-        } else {
-          setActiveModalVideoSrc(activeModalArticle.videoUrl || null);
-        }
-      });
-    } else {
-      setActiveModalVideoSrc(null);
-    }
-
-    return () => {
-      active = false;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
-    };
+    setActiveModalVideoSrc(activeModalArticle?.videoUrl || null);
+    setVideoPlaybackError(false);
   }, [activeModalArticle]);
 
   // Handle direct video file validation (< 700MB)
@@ -515,15 +440,26 @@ export const ProgramsView: React.FC = () => {
       let finalFileSizeBytes: number | undefined = undefined;
 
       if (uploadMode === 'FILE' && selectedFile) {
-        // Save video file to local IndexedDB for immediate playback
-        await saveVideoBlob(programId, selectedFile);
-        setUploadProgress(65);
-        finalVideoUrl = filePreviewUrl || `/api/programs/${programId}/video`;
-        finalFileName = selectedFile.name;
-        finalFileSizeBytes = selectedFile.size;
         if (!finalThumbnail) {
           finalThumbnail = 'https://images.unsplash.com/photo-1545324418-cc1a3fa10c00?auto=format&fit=crop&w=800&q=80';
         }
+        const uploadResult = await uploadFileDirectly({
+          file: selectedFile,
+          mediaCategory: 'VIDEO',
+          purpose: 'PROGRAM',
+          title: videoTitle.trim(),
+          summary: videoSummary.trim(),
+          category: videoCategory,
+          duration: videoDuration.trim() || '5 min watch',
+          thumbnailUrl: finalThumbnail,
+          status: 'PUBLISHED',
+          onProgress: (p) => {
+            setUploadProgress(p.percent);
+          }
+        });
+        finalVideoUrl = uploadResult.mediaUrl;
+        finalFileName = selectedFile.name;
+        finalFileSizeBytes = selectedFile.size;
       } else {
         // Video Link / URL mode
         finalVideoUrl = videoUrl.trim();
@@ -610,7 +546,6 @@ export const ProgramsView: React.FC = () => {
     if (!window.confirm('Are you sure you want to delete this academy video?')) return;
 
     try {
-      await deleteVideoBlob(id);
       const res = await fetch(`/api/programs/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setDynamicArticles(prev => {
@@ -1350,12 +1285,38 @@ export const ProgramsView: React.FC = () => {
                       />
                     );
                   }
+                  if (videoPlaybackError || (targetUrl.startsWith('blob:') && !activeModalVideoSrc)) {
+                    return (
+                      <div className="flex flex-col items-center justify-center p-8 text-center bg-slate-900 rounded-xl text-white">
+                        <AlertTriangle className="w-10 h-10 text-amber-400 mb-3" />
+                        <h4 className="text-sm sm:text-base font-bold text-white mb-1">Video Stream Unavailable</h4>
+                        <p className="text-xs text-slate-300 max-w-md mb-4">
+                          This video was stored in local browser storage in an earlier session and is no longer available on this device. Please re-upload this video guide to enable persistent cloud streaming across all devices.
+                        </p>
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const t = activeModalArticle.title;
+                              setActiveModalArticle(null);
+                              setIsPostModalOpen(true);
+                              setVideoTitle(t);
+                            }}
+                            className="px-4 py-2 bg-[#B49029] hover:bg-[#A99137] text-white text-xs font-bold rounded-lg transition-all cursor-pointer"
+                          >
+                            Re-upload Video Guide (Cloud)
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
                   return (
                     <video
                       src={activeModalVideoSrc || targetUrl}
                       controls
                       autoPlay
                       className="w-full h-full object-contain"
+                      onError={() => setVideoPlaybackError(true)}
                     />
                   );
                 })()}

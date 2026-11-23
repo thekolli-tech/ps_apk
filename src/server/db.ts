@@ -143,6 +143,11 @@ import {
   pgClaimUploadIntent,
   pgFinalizeUploadIntent,
   pgFailUploadIntent,
+  pgGetStaleUploadIntents,
+  pgIsStorageKeyInUse,
+  pgAcquireDistributedLock,
+  pgReleaseDistributedLock,
+  pgRenewDistributedLock,
   pgGetUserNotificationPreferences,
   pgUpdateUserNotificationPreferences,
   pgGetPreferencesByUnsubscribeToken,
@@ -530,6 +535,11 @@ export interface DbMediaUploadIntent {
   status: 'PENDING' | 'UPLOADING' | 'COMPLETED' | 'EXPIRED' | 'FAILED';
   expires_at: string;
   completed_at?: string | null;
+  session_uri_enc?: string | null;
+  client_checksum?: string | null;
+  verified_checksum?: string | null;
+  magic_bytes_verified?: boolean;
+  failure_reason?: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -1637,14 +1647,58 @@ export async function claimUploadIntent(
   return sqliteClaimUploadIntent(id, userId, isSuperAdmin, staleTimeoutMinutes);
 }
 
-export async function finalizeUploadIntent(id: string): Promise<boolean> {
-  if (isPostgresAuthoritative()) return pgFinalizeUploadIntent(id);
-  return sqliteFinalizeUploadIntent(id);
+export async function finalizeUploadIntent(
+  id: string,
+  verifiedChecksum?: string,
+  magicBytesVerified?: boolean
+): Promise<boolean> {
+  if (isPostgresAuthoritative()) return pgFinalizeUploadIntent(id, verifiedChecksum, magicBytesVerified);
+  return sqliteFinalizeUploadIntent(id, verifiedChecksum, magicBytesVerified);
 }
 
 export async function failUploadIntent(id: string, reason?: string): Promise<boolean> {
   if (isPostgresAuthoritative()) return pgFailUploadIntent(id, reason);
   return sqliteFailUploadIntent(id, reason);
+}
+
+export async function getStaleUploadIntents(
+  staleMinutes = 120,
+  limit = 50
+): Promise<DbMediaUploadIntent[]> {
+  if (isPostgresAuthoritative()) return pgGetStaleUploadIntents(staleMinutes, limit);
+  return sqliteGetStaleUploadIntents(staleMinutes, limit);
+}
+
+export async function isStorageKeyInUse(storageKey: string): Promise<boolean> {
+  if (!storageKey || !storageKey.trim()) return false;
+  if (isPostgresAuthoritative()) return pgIsStorageKeyInUse(storageKey);
+  return sqliteIsStorageKeyInUse(storageKey);
+}
+
+export async function acquireSqlDistributedLock(
+  lockKey: string,
+  ownerToken: string,
+  ttlSeconds = 60
+): Promise<boolean> {
+  if (isPostgresAuthoritative()) return pgAcquireDistributedLock(lockKey, ownerToken, ttlSeconds);
+  return sqliteAcquireDistributedLock(lockKey, ownerToken, ttlSeconds);
+}
+
+export async function releaseSqlDistributedLock(
+  lockKey: string,
+  ownerToken: string
+): Promise<boolean> {
+  if (isPostgresAuthoritative()) return pgReleaseDistributedLock(lockKey, ownerToken);
+  return sqliteReleaseDistributedLock(lockKey, ownerToken);
+}
+
+export async function renewSqlDistributedLock(
+  lockKey: string,
+  ownerToken: string,
+  ttlSeconds = 60
+): Promise<boolean> {
+  if (isPostgresAuthoritative()) return pgRenewDistributedLock(lockKey, ownerToken, ttlSeconds);
+  return sqliteRenewDistributedLock(lockKey, ownerToken, ttlSeconds);
 }
 
 export async function updateUploadIntentStorageKey(
@@ -2105,6 +2159,11 @@ function sqliteInitDatabase(): void {
       status TEXT NOT NULL DEFAULT 'PENDING',
       expires_at TEXT NOT NULL,
       completed_at TEXT,
+      session_uri_enc TEXT,
+      client_checksum TEXT,
+      verified_checksum TEXT,
+      magic_bytes_verified INTEGER DEFAULT 0,
+      failure_reason TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -5192,36 +5251,36 @@ function sqliteCreateMedia(item: Record<string, any>): string {
     id,
     item.title,
     item.summary || '',
-    item.video_url || item.media_url || '',
+    item.video_url || item.videoUrl || item.media_url || item.mediaUrl || '',
     item.thumbnail || '',
     item.type || 'MASTERCLASS',
     item.duration || '15:00',
-    item.author_name || 'Swamy Reddy Javidi',
+    item.author_name || item.authorName || 'Swamy Reddy Javidi',
     now,
     item.status || 'PUBLISHED',
     item.category || 'Real Estate Intelligence',
     item.tags || '[]',
-    item.episode_title || '',
-    item.episode_number || '',
+    item.episode_title || item.episodeTitle || '',
+    item.episode_number || item.episodeNumber || '',
     item.host || 'Swamy Reddy Javidi',
     item.guest || '',
-    item.guest_title || '',
-    item.published_date || '',
-    item.audio_url || '',
-    item.media_url || '',
-    item.file_size || 0,
-    item.mime_type || '',
-    item.storage_provider || 'PERSISTENT_STORAGE',
-    item.storage_key || '',
-    item.author_id || '',
+    item.guest_title || item.guestTitle || '',
+    item.published_date || item.publishedDate || '',
+    item.audio_url || item.audioUrl || '',
+    item.media_url || item.mediaUrl || '',
+    item.file_size || item.fileSize || 0,
+    item.mime_type || item.mimeType || '',
+    item.storage_provider || item.storageProvider || 'PERSISTENT_STORAGE',
+    item.storage_key || item.storageKey || '',
+    item.author_id || item.authorId || '',
     now,
-    item.broadcast_status || null,
-    item.scheduled_start_time || null,
-    item.actual_start_time || null,
-    item.end_time || null,
-    item.replay_url || null,
-    item.provider_video_id || null,
-    item.content_type || 'VIDEO'
+    item.broadcast_status || item.broadcastStatus || null,
+    item.scheduled_start_time || item.scheduledStartTime || null,
+    item.actual_start_time || item.actualStartTime || null,
+    item.end_time || item.endTime || null,
+    item.replay_url || item.replayUrl || null,
+    item.provider_video_id || item.providerVideoId || null,
+    item.content_type || item.contentType || 'VIDEO'
   );
   return id;
 }
@@ -5483,18 +5542,23 @@ function sqliteCreateUploadIntentRecord(intent: DbMediaUploadIntent): void {
   db.prepare(`
     INSERT INTO media_upload_intents (
       id, user_id, storage_key, storage_provider, expected_mime_type,
-      expected_file_size, media_category, status, expires_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      expected_file_size, media_category, status, expires_at,
+      session_uri_enc, client_checksum, failure_reason,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     intent.id,
     intent.user_id,
     intent.storage_key,
-    intent.storage_provider || 'CLOUDFLARE_R2',
+    intent.storage_provider || 'GOOGLE_DRIVE',
     intent.expected_mime_type || 'video/mp4',
     intent.expected_file_size || 0,
     intent.media_category || 'VIDEO',
     intent.status || 'PENDING',
     intent.expires_at || new Date(Date.now() + 3600000).toISOString(),
+    intent.session_uri_enc || null,
+    intent.client_checksum || null,
+    intent.failure_reason || null,
     intent.created_at || new Date().toISOString(),
     intent.updated_at || new Date().toISOString()
   );
@@ -5514,6 +5578,11 @@ function sqliteGetUploadIntentById(id: string): DbMediaUploadIntent | null {
     status: row.status,
     expires_at: row.expires_at,
     completed_at: row.completed_at || null,
+    session_uri_enc: row.session_uri_enc || null,
+    client_checksum: row.client_checksum || null,
+    verified_checksum: row.verified_checksum || null,
+    magic_bytes_verified: Boolean(row.magic_bytes_verified),
+    failure_reason: row.failure_reason || null,
     created_at: row.created_at,
     updated_at: row.updated_at
   };
@@ -5556,9 +5625,9 @@ function sqliteClaimUploadIntent(
       AND (? = 1 OR user_id = ?)
       AND (
         status = 'PENDING'
-        OR (status = 'UPLOADING' AND updated_at < datetime('now', ?))
+        OR (status = 'UPLOADING' AND datetime(updated_at) < datetime('now', ?))
       )
-      AND expires_at > datetime('now')
+      AND datetime(expires_at) > datetime('now')
   `).run(id, isSuperAdmin ? 1 : 0, userId, staleModifier);
 
   if (result.changes > 0) {
@@ -5597,22 +5666,64 @@ function sqliteClaimUploadIntent(
   return { success: false, status: 409, error: 'Upload intent is not in an uploadable state.' };
 }
 
-function sqliteFinalizeUploadIntent(id: string): boolean {
+function sqliteFinalizeUploadIntent(
+  id: string,
+  verifiedChecksum?: string,
+  magicBytesVerified?: boolean
+): boolean {
   const result = db.prepare(`
     UPDATE media_upload_intents
-    SET status = 'COMPLETED', completed_at = datetime('now'), updated_at = datetime('now')
-    WHERE id = ? AND status = 'UPLOADING'
-  `).run(id);
+    SET status = 'COMPLETED',
+        completed_at = datetime('now'),
+        updated_at = datetime('now'),
+        verified_checksum = COALESCE(?, verified_checksum),
+        magic_bytes_verified = COALESCE(?, magic_bytes_verified)
+    WHERE id = ? AND (status = 'UPLOADING' OR status = 'PENDING')
+  `).run(verifiedChecksum || null, magicBytesVerified ? 1 : null, id);
   return result.changes > 0;
 }
 
 function sqliteFailUploadIntent(id: string, reason?: string): boolean {
   const result = db.prepare(`
     UPDATE media_upload_intents
-    SET status = 'FAILED', updated_at = datetime('now')
-    WHERE id = ? AND (status = 'UPLOADING' OR status = 'PENDING')
-  `).run(id);
+    SET status = 'FAILED',
+        failure_reason = COALESCE(?, failure_reason),
+        updated_at = datetime('now')
+    WHERE id = ? AND (status = 'UPLOADING' OR status = 'PENDING' OR status = 'FAILED')
+  `).run(reason || null, id);
   return result.changes > 0;
+}
+
+function sqliteGetStaleUploadIntents(staleMinutes = 120, limit = 50): DbMediaUploadIntent[] {
+  const staleModifier = `-${staleMinutes} minutes`;
+  const rows = db.prepare(`
+    SELECT * FROM media_upload_intents
+    WHERE (status = 'UPLOADING' AND datetime(updated_at) < datetime('now', ?))
+       OR (status = 'PENDING' AND datetime(expires_at) < datetime('now'))
+       OR (status = 'FAILED' AND failure_reason LIKE '%CLEANUP_DRIVE_DELETE_FAILED%' AND datetime(updated_at) < datetime('now', '-15 minutes'))
+    ORDER BY updated_at ASC
+    LIMIT ?
+  `).all(staleModifier, limit) as any[];
+
+  return rows.map(row => ({
+    id: row.id,
+    user_id: row.user_id,
+    storage_key: row.storage_key,
+    storage_provider: row.storage_provider,
+    expected_mime_type: row.expected_mime_type,
+    expected_file_size: Number(row.expected_file_size),
+    media_category: row.media_category,
+    status: row.status,
+    expires_at: row.expires_at,
+    completed_at: row.completed_at || null,
+    session_uri_enc: row.session_uri_enc || null,
+    client_checksum: row.client_checksum || null,
+    verified_checksum: row.verified_checksum || null,
+    magic_bytes_verified: Boolean(row.magic_bytes_verified),
+    failure_reason: row.failure_reason || null,
+    created_at: row.created_at,
+    updated_at: row.updated_at
+  }));
 }
 
 function sqliteUpdateUploadIntentStorageKey(
@@ -5627,6 +5738,73 @@ function sqliteUpdateUploadIntentStorageKey(
     id
   );
   return true;
+}
+
+function sqliteAcquireDistributedLock(
+  lockKey: string,
+  ownerToken: string,
+  ttlSeconds: number
+): boolean {
+  const dbInstance = getSqliteDb();
+  return sqliteTransaction(() => {
+    // Purge expired lease if any
+    dbInstance.prepare(`
+      DELETE FROM system_distributed_locks
+      WHERE lock_key = ? AND datetime(expires_at) < datetime('now')
+    `).run(lockKey);
+
+    const ttlModifier = `+${ttlSeconds} seconds`;
+    const insertRes = dbInstance.prepare(`
+      INSERT OR IGNORE INTO system_distributed_locks (lock_key, owner_token, expires_at, created_at, updated_at)
+      VALUES (?, ?, datetime('now', ?), datetime('now'), datetime('now'))
+    `).run(lockKey, ownerToken, ttlModifier);
+
+    return Number(insertRes.changes) > 0;
+  });
+}
+
+function sqliteReleaseDistributedLock(
+  lockKey: string,
+  ownerToken: string
+): boolean {
+  const dbInstance = getSqliteDb();
+  const res = dbInstance.prepare(`
+    DELETE FROM system_distributed_locks
+    WHERE lock_key = ? AND owner_token = ?
+  `).run(lockKey, ownerToken);
+  return res.changes > 0;
+}
+
+function sqliteRenewDistributedLock(
+  lockKey: string,
+  ownerToken: string,
+  ttlSeconds: number
+): boolean {
+  const dbInstance = getSqliteDb();
+  return sqliteTransaction(() => {
+    const ttlModifier = `+${ttlSeconds} seconds`;
+    const res = dbInstance.prepare(`
+      UPDATE system_distributed_locks
+      SET expires_at = datetime('now', ?),
+          updated_at = datetime('now')
+      WHERE lock_key = ? AND owner_token = ? AND datetime(expires_at) > datetime('now')
+    `).run(ttlModifier, lockKey, ownerToken);
+    return Number(res.changes) > 0;
+  });
+}
+
+function sqliteIsStorageKeyInUse(storageKey: string): boolean {
+  if (!storageKey || !storageKey.trim()) return false;
+  const dbInstance = getSqliteDb();
+  const trimmed = storageKey.trim();
+  const row = dbInstance.prepare(`
+    SELECT 1 FROM media_items
+    WHERE storage_key = ?
+       OR video_url LIKE '%' || ? || '%'
+       OR media_url LIKE '%' || ? || '%'
+    LIMIT 1
+  `).get(trimmed, trimmed, trimmed);
+  return Boolean(row);
 }
 
 function sqliteGetMediaEngagement(mediaId: string, userId?: string): DbMediaEngagement {

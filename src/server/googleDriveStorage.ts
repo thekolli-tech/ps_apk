@@ -15,7 +15,7 @@ export interface GoogleDriveConfigStatus {
 }
 
 export const DRIVE_STORAGE_LIMITS = {
-  MAX_VIDEO_SIZE_BYTES: 500 * 1024 * 1024, // 500 MB
+  MAX_VIDEO_SIZE_BYTES: 700 * 1024 * 1024, // 700 MB
   MAX_AUDIO_SIZE_BYTES: 100 * 1024 * 1024, // 100 MB
   MAX_IMAGE_SIZE_BYTES: 10 * 1024 * 1024   // 10 MB
 };
@@ -65,6 +65,37 @@ export function decryptSecret(cipherBase64: string): string {
   const tag = buf.subarray(12, 28);
   const encrypted = buf.subarray(28);
   const decipher = crypto.createDecipheriv('aes-256-gcm', getSecretVaultKey(), iv);
+  decipher.setAuthTag(tag);
+  return decipher.update(encrypted) + decipher.final('utf8');
+}
+
+function getSessionUriVaultKey(): Buffer {
+  const secretMaterial = process.env.SESSION_SECRET || process.env.DATABASE_URL || 'property-studio-resumable-session-vault-key';
+  return crypto.createHash('sha256').update(`PropertyStudio:ResumableSessionURI:v1:${secretMaterial}`).digest();
+}
+
+/**
+ * Encrypts a Google Drive resumable upload session URI using AES-256-GCM.
+ * Cryptographic domain separation ensures it cannot be confused with other secrets.
+ */
+export function encryptSessionUri(uri: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getSessionUriVaultKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(uri, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([iv, tag, encrypted]).toString('base64');
+}
+
+/**
+ * Decrypts an AES-256-GCM encrypted Google Drive resumable upload session URI.
+ */
+export function decryptSessionUri(cipherBase64: string): string {
+  const buf = Buffer.from(cipherBase64, 'base64');
+  if (buf.length < 28) throw new Error('Session URI ciphertext is too short');
+  const iv = buf.subarray(0, 12);
+  const tag = buf.subarray(12, 28);
+  const encrypted = buf.subarray(28);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', getSessionUriVaultKey(), iv);
   decipher.setAuthTag(tag);
   return decipher.update(encrypted) + decipher.final('utf8');
 }
@@ -377,6 +408,7 @@ export async function initiateResumableDriveUpload(params: {
   contentType: string;
   fileSizeBytes: number;
   folderId: string;
+  origin?: string;
 }): Promise<string> {
   const accessToken = await getGoogleDriveAccessToken();
 
@@ -387,14 +419,20 @@ export async function initiateResumableDriveUpload(params: {
     mimeType: params.contentType
   };
 
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+    'Content-Type': 'application/json; charset=UTF-8',
+    'X-Upload-Content-Type': params.contentType,
+    'X-Upload-Content-Length': String(params.fileSizeBytes)
+  };
+
+  if (params.origin) {
+    headers['Origin'] = params.origin;
+  }
+
   const res = await fetch(initUrl, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json; charset=UTF-8',
-      'X-Upload-Content-Type': params.contentType,
-      'X-Upload-Content-Length': String(params.fileSizeBytes)
-    },
+    headers,
     body: JSON.stringify(metadata)
   });
 
@@ -409,6 +447,163 @@ export async function initiateResumableDriveUpload(params: {
   }
 
   return uploadUri;
+}
+
+/**
+ * Queries the current upload offset from a Google Drive resumable session URI.
+ * Enables client or server to determine byte status after interruption.
+ */
+export async function queryDriveUploadOffset(
+  uploadUri: string,
+  fileSizeBytes: number
+): Promise<{
+  completed: boolean;
+  bytesUploaded: number;
+  fileId?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(uploadUri, {
+      method: 'PUT',
+      headers: {
+        'Content-Length': '0',
+        'Content-Range': `bytes */${fileSizeBytes}`
+      }
+    });
+
+    if (res.status === 308) {
+      // 308 Resume Incomplete: Range header indicates received bytes
+      const range = res.headers.get('range');
+      if (range) {
+        const match = range.match(/bytes=0-(\d+)/);
+        if (match) {
+          const lastByte = parseInt(match[1], 10);
+          return { completed: false, bytesUploaded: lastByte + 1 };
+        }
+      }
+      return { completed: false, bytesUploaded: 0 };
+    }
+
+    if (res.status === 200 || res.status === 201) {
+      const data = await res.json() as any;
+      return {
+        completed: true,
+        bytesUploaded: fileSizeBytes,
+        fileId: data.id
+      };
+    }
+
+    if (res.status === 404 || res.status === 410) {
+      return { completed: false, bytesUploaded: 0, error: 'Upload session has expired or does not exist.' };
+    }
+
+    const text = await res.text();
+    return { completed: false, bytesUploaded: 0, error: `Google Drive status check returned status ${res.status}: ${text}` };
+  } catch (err: any) {
+    return { completed: false, bytesUploaded: 0, error: `Failed to query Google Drive upload status: ${err.message}` };
+  }
+}
+
+/**
+ * Validates the initial bytes of a media file against known container signatures.
+ * Detects and rejects malicious scripts, HTML polyglots, and mismatched file formats.
+ */
+export function validateMediaMagicBytes(
+  buffer: Buffer,
+  mediaCategory: 'VIDEO' | 'AUDIO' | 'IMAGE',
+  _expectedMime?: string
+): { valid: boolean; detectedMime?: string; error?: string } {
+  if (!buffer || buffer.length < 4) {
+    return { valid: false, error: 'File header too small to determine format (minimum 4 bytes required).' };
+  }
+
+  // Dangerous executable binary signature check (DOS MZ / Windows PE)
+  if (buffer.length >= 2 && buffer[0] === 0x4D && buffer[1] === 0x5A) {
+    return { valid: false, error: 'Executable binary signature (MZ / DOS PE) detected in media payload.' };
+  }
+
+  // Dangerous shell script shebang signature check
+  if (buffer.length >= 2 && buffer[0] === 0x23 && buffer[1] === 0x21) {
+    return { valid: false, error: 'Executable shell script shebang signature (#!) detected in media payload.' };
+  }
+
+  // Dangerous script signature check in initial 512 bytes
+  const headerAscii = buffer.subarray(0, Math.min(buffer.length, 512)).toString('ascii').toLowerCase();
+  const dangerousSignatures = ['<script', '<?php', '<% ', '<!doctype html', '<html', 'javascript:', 'eval(', 'onload=', '<!entity'];
+  for (const sig of dangerousSignatures) {
+    if (headerAscii.includes(sig)) {
+      return { valid: false, error: `Malicious script signature detected in file header: "${sig}"` };
+    }
+  }
+
+  if (mediaCategory === 'VIDEO') {
+    // MP4 / MOV: bytes 4-7 must be 'ftyp'
+    if (buffer.length >= 8 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+      return { valid: true, detectedMime: 'video/mp4' };
+    }
+    // WebM / Matroska: 0x1A 0x45 0xDF 0xA3
+    if (buffer[0] === 0x1A && buffer[1] === 0x45 && buffer[2] === 0xDF && buffer[3] === 0xA3) {
+      return { valid: true, detectedMime: 'video/webm' };
+    }
+    // AVI: 'RIFF' at 0..3 and 'AVI ' at 8..11
+    if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'AVI ') {
+      return { valid: true, detectedMime: 'video/x-msvideo' };
+    }
+    return { valid: false, error: 'Video container signature mismatch. Expected valid MP4 (ftyp), WebM, or AVI header.' };
+  }
+
+  if (mediaCategory === 'AUDIO') {
+    // MP3 ID3 header: 'ID3' at 0..2
+    if (buffer.subarray(0, 3).toString('ascii') === 'ID3') {
+      return { valid: true, detectedMime: 'audio/mpeg' };
+    }
+    // MP3 sync word: 0xFF followed by 0xE0 mask
+    if (buffer[0] === 0xFF && (buffer[1] & 0xE0) === 0xE0) {
+      return { valid: true, detectedMime: 'audio/mpeg' };
+    }
+    // WAV: 'RIFF' at 0..3 and 'WAVE' at 8..11
+    if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WAVE') {
+      return { valid: true, detectedMime: 'audio/wav' };
+    }
+    // OGG: 'OggS' at 0..3
+    if (buffer.subarray(0, 4).toString('ascii') === 'OggS') {
+      return { valid: true, detectedMime: 'audio/ogg' };
+    }
+    // M4A: 'ftyp' at 4..7
+    if (buffer.length >= 8 && buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+      return { valid: true, detectedMime: 'audio/mp4' };
+    }
+    return { valid: false, error: 'Audio container signature mismatch. Expected valid MP3 (ID3/sync), WAV, OGG, or M4A header.' };
+  }
+
+  if (mediaCategory === 'IMAGE') {
+    // JPEG: 0xFF 0xD8 0xFF
+    if (buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) {
+      return { valid: true, detectedMime: 'image/jpeg' };
+    }
+    // PNG: 0x89 0x50 0x4E 0x47 0x0D 0x0A 0x1A 0x0A
+    if (
+      buffer.length >= 8 &&
+      buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47 &&
+      buffer[4] === 0x0D && buffer[5] === 0x0A && buffer[6] === 0x1A && buffer[7] === 0x0A
+    ) {
+      return { valid: true, detectedMime: 'image/png' };
+    }
+    // WebP: 'RIFF' at 0..3 and 'WEBP' at 8..11
+    if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') {
+      return { valid: true, detectedMime: 'image/webp' };
+    }
+    // GIF: 'GIF87a' or 'GIF89a'
+    if (buffer.length >= 6) {
+      const gifHeader = buffer.subarray(0, 6).toString('ascii');
+      if (gifHeader === 'GIF87a' || gifHeader === 'GIF89a') {
+        return { valid: true, detectedMime: 'image/gif' };
+      }
+    }
+    return { valid: false, error: 'Image container signature mismatch. Expected valid JPEG, PNG, WebP, or GIF header.' };
+  }
+
+  return { valid: true };
 }
 
 /**
@@ -467,11 +662,18 @@ export async function uploadStreamToDrive(params: {
 export async function verifyDriveFile(
   fileId: string,
   expectedMime?: string,
-  expectedSize?: number
+  expectedSize?: number,
+  options?: {
+    expectedMd5?: string;
+    mediaCategory?: 'VIDEO' | 'AUDIO' | 'IMAGE';
+    skipMagicBytes?: boolean;
+  }
 ): Promise<{
   verified: boolean;
   actualSizeBytes?: number;
   actualMimeType?: string;
+  md5Checksum?: string;
+  magicBytesVerified?: boolean;
   error?: string;
 }> {
   const config = getGoogleDriveConfig();
@@ -480,13 +682,15 @@ export async function verifyDriveFile(
     return {
       verified: true,
       actualSizeBytes: expectedSize || 1024,
-      actualMimeType: expectedMime || 'video/mp4'
+      actualMimeType: expectedMime || 'video/mp4',
+      md5Checksum: options?.expectedMd5 || 'simulated_md5_hash',
+      magicBytesVerified: true
     };
   }
 
   try {
     const accessToken = await getGoogleDriveAccessToken();
-    const url = `https://www.googleapis.com/drive/v3/files/${fileId}?fields=id,name,size,mimeType,trashed`;
+    const url = `https://www.googleapis.com/drive/v3/files/${fileId}?fields=id,name,size,mimeType,trashed,md5Checksum`;
 
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${accessToken}` }
@@ -508,19 +712,86 @@ export async function verifyDriveFile(
 
     const actualSizeBytes = Number(data.size || 0);
     const actualMimeType = data.mimeType || '';
+    const md5Checksum = data.md5Checksum || undefined;
 
     if (actualSizeBytes <= 0) {
       return { verified: false, error: 'File in Google Drive is empty (0 bytes).' };
     }
 
-    if (expectedSize && actualSizeBytes > expectedSize * 1.5) {
-      return { verified: false, error: `Uploaded size (${actualSizeBytes}) exceeds expected limit (${expectedSize}).` };
+    // Exact size check: reject partial uploads or oversized files
+    if (expectedSize !== undefined && expectedSize !== null && actualSizeBytes !== expectedSize) {
+      return {
+        verified: false,
+        actualSizeBytes,
+        actualMimeType,
+        error: `File size mismatch: expected ${expectedSize} bytes, got ${actualSizeBytes} bytes.`
+      };
+    }
+
+    // MD5 Checksum verification if expected MD5 is supplied
+    if (options?.expectedMd5 && md5Checksum) {
+      if (md5Checksum.toLowerCase() !== options.expectedMd5.toLowerCase()) {
+        return {
+          verified: false,
+          actualSizeBytes,
+          actualMimeType,
+          md5Checksum,
+          error: `MD5 checksum mismatch: expected ${options.expectedMd5}, got ${md5Checksum}.`
+        };
+      }
+    }
+
+    // Magic Bytes container verification (reads initial 512 bytes via alt=media)
+    let magicBytesVerified = false;
+    if (options?.mediaCategory && !options?.skipMagicBytes) {
+      try {
+        const chunkRes = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Range: 'bytes=0-511'
+          }
+        });
+
+        if (chunkRes.ok || chunkRes.status === 206) {
+          const arrayBuffer = await chunkRes.arrayBuffer();
+          const buffer = Buffer.from(arrayBuffer);
+          const magicCheck = validateMediaMagicBytes(buffer, options.mediaCategory, expectedMime);
+          if (!magicCheck.valid) {
+            return {
+              verified: false,
+              actualSizeBytes,
+              actualMimeType,
+              md5Checksum,
+              error: magicCheck.error || 'Magic bytes validation failed.'
+            };
+          }
+          magicBytesVerified = true;
+        } else {
+          return {
+            verified: false,
+            actualSizeBytes,
+            actualMimeType,
+            md5Checksum,
+            error: `Failed to read media header from Google Drive (HTTP ${chunkRes.status}).`
+          };
+        }
+      } catch (chunkErr: any) {
+        return {
+          verified: false,
+          actualSizeBytes,
+          actualMimeType,
+          md5Checksum,
+          error: `Failed to verify file container signature: ${chunkErr.message}`
+        };
+      }
     }
 
     return {
       verified: true,
       actualSizeBytes,
-      actualMimeType
+      actualMimeType,
+      md5Checksum,
+      magicBytesVerified
     };
   } catch (err: any) {
     return { verified: false, error: `Failed to verify Google Drive file: ${err.message}` };

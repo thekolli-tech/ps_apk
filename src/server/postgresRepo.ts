@@ -3535,24 +3535,32 @@ export async function pgCreateUploadIntentRecord(intent: {
   media_category: string;
   status?: string;
   expires_at: string;
+  session_uri_enc?: string | null;
+  client_checksum?: string | null;
+  failure_reason?: string | null;
   created_at?: string;
   updated_at?: string;
 }): Promise<void> {
   await queryPostgres(
     `INSERT INTO media_upload_intents (
       id, user_id, storage_key, storage_provider, expected_mime_type,
-      expected_file_size, media_category, status, expires_at, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      expected_file_size, media_category, status, expires_at,
+      session_uri_enc, client_checksum, failure_reason,
+      created_at, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
     [
       intent.id,
       intent.user_id,
       intent.storage_key,
-      intent.storage_provider || 'CLOUDFLARE_R2',
+      intent.storage_provider || 'GOOGLE_DRIVE',
       intent.expected_mime_type,
       intent.expected_file_size,
       intent.media_category,
       intent.status || 'PENDING',
       intent.expires_at,
+      intent.session_uri_enc || null,
+      intent.client_checksum || null,
+      intent.failure_reason || null,
       intent.created_at || new Date().toISOString(),
       intent.updated_at || new Date().toISOString()
     ]
@@ -3577,6 +3585,11 @@ export async function pgGetUploadIntentById(id: string): Promise<any | null> {
     status: row.status,
     expires_at: toIso(row.expires_at),
     completed_at: row.completed_at ? toIso(row.completed_at) : null,
+    session_uri_enc: row.session_uri_enc || null,
+    client_checksum: row.client_checksum || null,
+    verified_checksum: row.verified_checksum || null,
+    magic_bytes_verified: Boolean(row.magic_bytes_verified),
+    failure_reason: row.failure_reason || null,
     created_at: toIso(row.created_at),
     updated_at: toIso(row.updated_at)
   };
@@ -3655,6 +3668,11 @@ export async function pgClaimUploadIntent(
         status: row.status,
         expires_at: toIso(row.expires_at),
         completed_at: row.completed_at ? toIso(row.completed_at) : null,
+        session_uri_enc: row.session_uri_enc || null,
+        client_checksum: row.client_checksum || null,
+        verified_checksum: row.verified_checksum || null,
+        magic_bytes_verified: Boolean(row.magic_bytes_verified),
+        failure_reason: row.failure_reason || null,
         created_at: toIso(row.created_at),
         updated_at: toIso(row.updated_at)
       }
@@ -3699,13 +3717,21 @@ export async function pgClaimUploadIntent(
 /**
  * Atomically marks an in-progress upload intent as COMPLETED.
  */
-export async function pgFinalizeUploadIntent(id: string): Promise<boolean> {
+export async function pgFinalizeUploadIntent(
+  id: string,
+  verifiedChecksum?: string,
+  magicBytesVerified?: boolean
+): Promise<boolean> {
   const res = await queryPostgres(
     `UPDATE media_upload_intents
-     SET status = 'COMPLETED', completed_at = NOW(), updated_at = NOW()
-     WHERE id = $1 AND status = 'UPLOADING'
+     SET status = 'COMPLETED',
+         completed_at = NOW(),
+         updated_at = NOW(),
+         verified_checksum = COALESCE($2, verified_checksum),
+         magic_bytes_verified = COALESCE($3, magic_bytes_verified)
+     WHERE id = $1 AND (status = 'UPLOADING' OR status = 'PENDING')
      RETURNING id`,
-    [id]
+    [id, verifiedChecksum || null, magicBytesVerified ?? null]
   );
   return (res.rowCount || 0) > 0;
 }
@@ -3716,10 +3742,122 @@ export async function pgFinalizeUploadIntent(id: string): Promise<boolean> {
 export async function pgFailUploadIntent(id: string, reason?: string): Promise<boolean> {
   const res = await queryPostgres(
     `UPDATE media_upload_intents
-     SET status = 'FAILED', updated_at = NOW()
-     WHERE id = $1 AND (status = 'UPLOADING' OR status = 'PENDING')
+     SET status = 'FAILED',
+         failure_reason = COALESCE($2, failure_reason),
+         updated_at = NOW()
+     WHERE id = $1 AND (status = 'UPLOADING' OR status = 'PENDING' OR status = 'FAILED')
      RETURNING id`,
-    [id]
+    [id, reason || null]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+/**
+ * Queries stale upload intents for automated cleanup.
+ * Matches intents in UPLOADING state longer than staleMinutes or expired PENDING intents,
+ * as well as intents that failed deletion in previous cycles for retry.
+ */
+export async function pgGetStaleUploadIntents(staleMinutes = 120, limit = 50): Promise<any[]> {
+  const res = await queryPostgres(
+    `SELECT * FROM media_upload_intents
+     WHERE (status = 'UPLOADING' AND updated_at < NOW() - make_interval(mins => $1))
+        OR (status = 'PENDING' AND expires_at < NOW())
+        OR (status = 'FAILED' AND failure_reason LIKE '%CLEANUP_DRIVE_DELETE_FAILED%' AND updated_at < NOW() - INTERVAL '15 minutes')
+     ORDER BY updated_at ASC
+     LIMIT $2`,
+    [staleMinutes, limit]
+  );
+  return res.rows.map(row => ({
+    id: row.id,
+    user_id: row.user_id,
+    storage_key: row.storage_key,
+    storage_provider: row.storage_provider,
+    expected_mime_type: row.expected_mime_type,
+    expected_file_size: Number(row.expected_file_size),
+    media_category: row.media_category,
+    status: row.status,
+    expires_at: toIso(row.expires_at),
+    completed_at: row.completed_at ? toIso(row.completed_at) : null,
+    session_uri_enc: row.session_uri_enc || null,
+    client_checksum: row.client_checksum || null,
+    verified_checksum: row.verified_checksum || null,
+    magic_bytes_verified: Boolean(row.magic_bytes_verified),
+    failure_reason: row.failure_reason || null,
+    created_at: toIso(row.created_at),
+    updated_at: toIso(row.updated_at)
+  }));
+}
+
+/**
+ * Checks if a storageKey is referenced by any published or active media items.
+ * Prevents accidental deletion of live media assets during stale cleanup.
+ */
+export async function pgIsStorageKeyInUse(storageKey: string): Promise<boolean> {
+  if (!storageKey || !storageKey.trim()) return false;
+  const res = await queryPostgres(
+    `SELECT 1 FROM media_items
+     WHERE storage_key = $1
+        OR video_url LIKE '%' || $1 || '%'
+        OR media_url LIKE '%' || $1 || '%'
+     LIMIT 1`,
+    [storageKey.trim()]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+/**
+ * Inserts or updates only if row does not exist or existing lease has expired.
+ */
+export async function pgAcquireDistributedLock(
+  lockKey: string,
+  ownerToken: string,
+  ttlSeconds: number
+): Promise<boolean> {
+  const res = await queryPostgres(
+    `INSERT INTO system_distributed_locks (lock_key, owner_token, expires_at, created_at, updated_at)
+     VALUES ($1, $2, NOW() + make_interval(secs => $3), NOW(), NOW())
+     ON CONFLICT (lock_key) DO UPDATE
+       SET owner_token = EXCLUDED.owner_token,
+           expires_at = EXCLUDED.expires_at,
+           updated_at = NOW()
+       WHERE system_distributed_locks.expires_at < NOW()
+     RETURNING lock_key`,
+    [lockKey, ownerToken, ttlSeconds]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+/**
+ * Safely releases a distributed lease in PostgreSQL only if owner_token matches.
+ */
+export async function pgReleaseDistributedLock(
+  lockKey: string,
+  ownerToken: string
+): Promise<boolean> {
+  const res = await queryPostgres(
+    `DELETE FROM system_distributed_locks
+     WHERE lock_key = $1 AND owner_token = $2
+     RETURNING lock_key`,
+    [lockKey, ownerToken]
+  );
+  return (res.rowCount || 0) > 0;
+}
+
+/**
+ * Safely renews an active distributed lease in PostgreSQL only if owner_token matches and lease is not expired.
+ */
+export async function pgRenewDistributedLock(
+  lockKey: string,
+  ownerToken: string,
+  ttlSeconds: number
+): Promise<boolean> {
+  const res = await queryPostgres(
+    `UPDATE system_distributed_locks
+     SET expires_at = NOW() + make_interval(secs => $3),
+         updated_at = NOW()
+     WHERE lock_key = $1 AND owner_token = $2 AND expires_at > NOW()
+     RETURNING lock_key`,
+    [lockKey, ownerToken, ttlSeconds]
   );
   return (res.rowCount || 0) > 0;
 }
