@@ -78,6 +78,15 @@
   --ps-danger: #DC2626;
 }
 
+@layer base {
+  body {
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+}
+
 /* ==============================================================================
    LARGE DISPLAYS & TELEVISIONS (2K, 4K, 85-100 INCH SCREEN ADAPTATION)
    Scaling base rem units allows rem-based Tailwind layouts to scale naturally

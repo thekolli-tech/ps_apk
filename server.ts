@@ -248,8 +248,27 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.set('trust proxy', 1);
 
-// Global Defense-in-Depth HTTP Security Headers
-app.use((_req: Request, res: Response, next: NextFunction) => {
+// Global Defense-in-Depth HTTP Security Headers & Capacitor Mobile CORS
+const MOBILE_ALLOWED_ORIGINS = new Set([
+  'capacitor://localhost',
+  'https://localhost',
+  'http://localhost',
+]);
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  if (origin && MOBILE_ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    res.setHeader('Vary', 'Origin');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
+
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
@@ -276,11 +295,13 @@ app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
 });
 app.use(cookieParser());
 
-function sessionCookieOptions() {
+function sessionCookieOptions(req?: Request) {
+  const origin = req?.headers.origin;
+  const isCapacitorOrigin = Boolean(origin && MOBILE_ALLOWED_ORIGINS.has(origin));
   return {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax' as const,
+    secure: process.env.NODE_ENV === 'production' || isCapacitorOrigin,
+    sameSite: (isCapacitorOrigin ? 'none' : 'lax') as 'none' | 'lax',
     path: '/',
     maxAge: 30 * 24 * 60 * 60 * 1000
   };
@@ -594,7 +615,7 @@ app.post('/api/auth/login', async (req: Request, res: Response): Promise<void> =
     await updateLastLogin(user.id);
 
     // Set secure HttpOnly cookie
-    res.cookie('ps_session', token, sessionCookieOptions());
+    res.cookie('ps_session', token, sessionCookieOptions(req));
 
     const { password_hash, salt, ...safeUser } = user;
     let assignedPropertyIds: string[] = [];
@@ -674,7 +695,7 @@ app.post('/api/auth/google', async (req: Request, res: Response): Promise<void> 
     }
 
     if (authResult.sessionToken) {
-      res.cookie('ps_session', authResult.sessionToken, sessionCookieOptions());
+      res.cookie('ps_session', authResult.sessionToken, sessionCookieOptions(req));
     }
 
     const hasVerifiedPhone = authResult.user.role === 'SUPER_ADMIN' || authResult.user.role === 'PROPERTY_SEEKER' || Boolean(
@@ -842,7 +863,7 @@ app.get('/api/auth/google/callback', async (req: Request, res: Response): Promis
     }
 
     if (authResult.sessionToken) {
-      res.cookie('ps_session', authResult.sessionToken, sessionCookieOptions());
+      res.cookie('ps_session', authResult.sessionToken, sessionCookieOptions(req));
     }
 
     const hasVerifiedPhone = authResult.user.role === 'SUPER_ADMIN' || authResult.user.role === 'PROPERTY_SEEKER' || Boolean(
@@ -1902,7 +1923,7 @@ app.post('/api/auth/register', async (req: Request, res: Response): Promise<void
     }
 
     const { token } = await createSession(newUser.id, req.headers['user-agent'], req.ip);
-    res.cookie('ps_session', token, sessionCookieOptions());
+    res.cookie('ps_session', token, sessionCookieOptions(req));
 
     if (safeRole !== 'PROPERTY_SEEKER') {
       try {
@@ -4661,9 +4682,9 @@ function isTrustedOrigin(originOrUrl: string | undefined, hostHeader?: string): 
     const hostname = parsed.hostname.toLowerCase();
     const protocol = parsed.protocol;
 
-    // 1. Localhost / Loopback development & testing
+    // 1. Localhost / Loopback development, testing & Capacitor mobile WebView
     if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]') {
-      return protocol === 'http:' || protocol === 'https:';
+      return protocol === 'http:' || protocol === 'https:' || (hostname === 'localhost' && protocol === 'capacitor:');
     }
 
     // Must use HTTPS in non-local environments

@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { getApiBaseUrl, openExternalUrl, resolveApiUrl } from '../../lib/nativeApi';
 import { useApp } from '../../context/AppContext';
 import { isPropertySeeker, postLoginDestination } from '../../shared/policy';
 import { isPhoneOtpRequired } from '../../shared/authConfig';
@@ -528,24 +530,33 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose }) => {
     }
 
     try {
+      const oauthUrl = resolveApiUrl('/api/auth/google/authorize?mode=redirect');
+      if (Capacitor.isNativePlatform()) {
+        await openExternalUrl(oauthUrl);
+        setGoogleLoading(false);
+        setErrorMsg('Google Sign-In opened in your system browser. Complete sign-in there or use email/password below.');
+        return;
+      }
+
       const width = 500;
       const height = 620;
       const left = Math.max(0, Math.round((window.innerWidth - width) / 2 + window.screenX));
       const top = Math.max(0, Math.round((window.innerHeight - height) / 2 + window.screenY));
 
       const popup = window.open(
-        '/api/auth/google/authorize?mode=redirect',
+        oauthUrl,
         'property_studio_google_auth',
         `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,status=no,resizable=yes`
       );
 
       if (!popup) {
-        window.location.href = '/api/auth/google/authorize?mode=redirect';
+        window.location.href = oauthUrl;
         return;
       }
 
       const handleMessage = (event: MessageEvent) => {
-        if (event.origin !== window.location.origin) return;
+        const apiOrigin = getApiBaseUrl();
+        if (event.origin !== window.location.origin && event.origin !== apiOrigin) return;
         if (event.data?.type === 'GOOGLE_AUTH_SUCCESS') {
           window.removeEventListener('message', handleMessage);
           clearInterval(pollTimer);
