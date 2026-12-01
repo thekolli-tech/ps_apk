@@ -87,6 +87,89 @@
   }
 }
 
+/* ============================================================================
+   ANDROID NATIVE LIQUID GLASS VISUAL SYSTEM (Scoped to Android Native Shell)
+   ============================================================================ */
+.ps-android-mesh-bg {
+  background: linear-gradient(145deg, #F3F5F9 0%, #F8F6F0 48%, #EEF2F8 100%);
+  color: #0F1523;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.ps-android-heading {
+  font-family: 'Plus Jakarta Sans', -apple-system, sans-serif;
+  letter-spacing: -0.015em;
+}
+
+.ps-android-mono {
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.liquid-glass {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.56) 100%);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 8px 24px rgba(15, 21, 35, 0.08);
+}
+
+.liquid-glass-gold {
+  background: linear-gradient(180deg, rgba(251, 245, 228, 0.92) 0%, rgba(246, 234, 200, 0.76) 100%);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid #E6CF96;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 6px 18px rgba(185, 154, 36, 0.16);
+}
+
+.liquid-glass-slate {
+  background: linear-gradient(180deg, rgba(226, 236, 250, 0.9) 0%, rgba(212, 226, 246, 0.72) 100%);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(148, 179, 224, 0.65);
+}
+
+@keyframes psCausticDrift1 {
+  0%, 100% { transform: translate3d(0px, 0px, 0) scale(1); }
+  50% { transform: translate3d(28px, 22px, 0) scale(1.08); }
+}
+
+@keyframes psCausticDrift2 {
+  0%, 100% { transform: translate3d(0px, 0px, 0) scale(1); }
+  50% { transform: translate3d(-24px, 26px, 0) scale(1.06); }
+}
+
+@keyframes psCausticDrift3 {
+  0%, 100% { transform: translate3d(0px, 0px, 0) scale(1); }
+  50% { transform: translate3d(18px, -24px, 0) scale(1.07); }
+}
+
+.ps-caustic-orb-1 {
+  animation: psCausticDrift1 18s ease-in-out infinite;
+  filter: blur(80px);
+}
+
+.ps-caustic-orb-2 {
+  animation: psCausticDrift2 18s ease-in-out infinite;
+  filter: blur(80px);
+}
+
+.ps-caustic-orb-3 {
+  animation: psCausticDrift3 18s ease-in-out infinite;
+  filter: blur(80px);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 /* ==============================================================================
    LARGE DISPLAYS & TELEVISIONS (2K, 4K, 85-100 INCH SCREEN ADAPTATION)
    Scaling base rem units allows rem-based Tailwind layouts to scale naturally

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Capacitor } from '@capacitor/core';
 import { AppProvider, useApp } from './context/AppContext';
 import { RouterProvider } from './router/RouterContext';
 import { Header } from './components/common/Header';
@@ -48,6 +49,7 @@ const ProgramsView = React.lazy(() => import('./components/programs/ProgramsView
 const PSTestimonialsView = React.lazy(() => import('./components/testimonials/PSTestimonialsView').then(m => ({ default: m.PSTestimonialsView })));
 const AboutUsView = React.lazy(() => import('./components/about/AboutUsView').then(m => ({ default: m.AboutUsView })));
 const NotFoundPage = React.lazy(() => import('./components/common/NotFoundPage').then(m => ({ default: m.NotFoundPage })));
+const AndroidLiquidGlassApp = React.lazy(() => import('./components/android/AndroidLiquidGlassApp').then(m => ({ default: m.AndroidLiquidGlassApp })));
 import { LeftSidebar } from './components/authenticated/LeftSidebar';
 
 const ViewSkeleton: React.FC = () => (
@@ -154,6 +156,88 @@ const AppContent: React.FC = () => {
 
   const isForcedMobile = deviceMode === 'MOBILE_APK';
   const isForcedDesktop = deviceMode === 'DESKTOP';
+  const isAndroidNative = Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+
+  if (isAndroidNative) {
+    const renderWorkspaceView = (view: ViewType) => (
+      <React.Suspense fallback={<ViewSkeleton />}>
+        {view === 'PROPERTIES' && (
+          <PropertyList onClaimProject={(prop) => setClaimTarget(prop)} />
+        )}
+        {view === 'MARKET_INSIGHTS' && <MarketTrendsView />}
+        {view === 'LEADS_MARKET' && <LeadMarketplace onOpenWalletModal={() => setWalletModalOpen(true)} />}
+        {view === 'MEDIA' && <MediaEngine onOpenLoginModal={() => setLoginModalOpen(true)} />}
+        {view === 'CONFERENCE' && <CorporateConferenceView onOpenLoginModal={() => setLoginModalOpen(true)} />}
+        {view === 'REQUIREMENT' && <PropertyRequirementView />}
+        {view === 'PROGRAMS' && <ProgramsView />}
+        {view === 'REVIEWS' && <ReviewRatingView onOpenLoginModal={() => setLoginModalOpen(true)} />}
+        {view === 'TESTIMONIALS' && <PSTestimonialsView />}
+        {view === 'DASHBOARD' && (isLoggedIn ? <UserDashboard /> : <AuthRequiredCard view="DASHBOARD" onOpenLoginModal={() => setLoginModalOpen(true)} />)}
+        {view === 'DEVELOPER' && isLoggedIn && <DeveloperDashboard />}
+        {view === 'PROPERTY_ADMIN' && isLoggedIn && <PropertyAdminDashboard />}
+        {view === 'ADMIN' && isLoggedIn && <SuperAdminDashboard />}
+      </React.Suspense>
+    );
+
+    return (
+      <>
+        <React.Suspense fallback={<ViewSkeleton />}>
+          <AndroidLiquidGlassApp
+            onOpenSearch={() => setSearchModalOpen(true)}
+            onOpenLogin={() => setLoginModalOpen(true)}
+            onOpenProfile={() => setProfileModalOpen(true)}
+            onOpenSupport={(ctx) => {
+              setSupportContext(ctx);
+              setSupportOpen(true);
+            }}
+            renderWorkspaceView={renderWorkspaceView}
+          />
+        </React.Suspense>
+
+        {supportOpen && (
+          <React.Suspense fallback={null}>
+            <PropertyStudioSupportDesk
+              isOpen={supportOpen}
+              onClose={() => {
+                setSupportOpen(false);
+                setSupportContext(undefined);
+              }}
+              initialContext={supportContext}
+            />
+          </React.Suspense>
+        )}
+
+        <LoginModal isOpen={loginModalOpen} onClose={() => setLoginModalOpen(false)} />
+
+        <UniversalSearchModal
+          isOpen={searchModalOpen}
+          onClose={() => setSearchModalOpen(false)}
+          onOpenLoginModal={() => setLoginModalOpen(true)}
+          onOpenSupport={() => setSupportOpen(true)}
+        />
+
+        {profileModalOpen && (
+          <React.Suspense fallback={null}>
+            <ProfileControlPanelModal isOpen={profileModalOpen} onClose={() => setProfileModalOpen(false)} />
+          </React.Suspense>
+        )}
+
+        {walletModalOpen && (
+          <React.Suspense fallback={null}>
+            <WalletModal isOpen={walletModalOpen} onClose={() => setWalletModalOpen(false)} />
+          </React.Suspense>
+        )}
+
+        {claimTarget && (
+          <React.Suspense fallback={null}>
+            <ClaimProjectModal property={claimTarget} isOpen={!!claimTarget} onClose={() => setClaimTarget(null)} />
+          </React.Suspense>
+        )}
+
+        <Toast />
+      </>
+    );
+  }
 
   return (
     <div

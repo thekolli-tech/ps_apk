@@ -1,0 +1,63 @@
+name: Publish Android OTA Web Bundle
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-ota:
+    name: Build & Publish Android OTA Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'package-lock.json'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web bundle
+        env:
+          VITE_API_BASE_URL: https://psbysrj01.vercel.app
+          VITE_APP_VERSION: 1.1.${{ github.run_number }}
+        run: npm run build
+
+      - name: Package dist.zip & update manifest.json
+        run: |
+          VERSION="1.1.${{ github.run_number }}"
+          (cd dist && zip -r ../dist.zip .)
+          SHA256=$(sha256sum dist.zip | awk '{print $1}')
+          cat > manifest.json <<EOF
+          {
+            "version": "$VERSION",
+            "minNativeVersion": 1,
+            "channel": "production",
+            "checksum": "$SHA256",
+            "url": "https://github.com/thekolli-tech/ps_apk/releases/download/ota-android-latest/dist.zip"
+          }
+          EOF
+
+      - name: Publish OTA release asset (ota-android-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ota-android-latest
+          name: Android OTA Bundle (Latest)
+          files: |
+            dist.zip
+            manifest.json

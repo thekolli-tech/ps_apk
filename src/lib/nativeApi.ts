@@ -91,9 +91,9 @@ export function initNativeShell(): void {
   }
   shellInitialized = true;
 
-  StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+  StatusBar.setStyle({ style: Style.Light }).catch(() => {});
   if (Capacitor.getPlatform() === 'android') {
-    StatusBar.setBackgroundColor({ color: '#001C38' }).catch(() => {});
+    StatusBar.setOverlaysWebView({ overlay: true }).catch(() => {});
   }
 
   CapApp.addListener('backButton', ({ canGoBack }) => {

@@ -1,0 +1,6 @@
+{
+  "version": "1.1.0",
+  "minNativeVersion": 1,
+  "channel": "production",
+  "url": "https://github.com/thekolli-tech/ps_apk/releases/download/ota-android-latest/dist.zip"
+}
