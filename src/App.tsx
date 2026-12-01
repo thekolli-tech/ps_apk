@@ -172,6 +172,23 @@ const AppContent: React.FC = () => {
         {view === 'PROGRAMS' && <ProgramsView />}
         {view === 'REVIEWS' && <ReviewRatingView onOpenLoginModal={() => setLoginModalOpen(true)} />}
         {view === 'TESTIMONIALS' && <PSTestimonialsView />}
+        {view === 'COMMUNITY' && (
+          <CommunityForumView
+            onOpenLoginModal={() => setLoginModalOpen(true)}
+            initialCommunityId={routeParams.communityId || null}
+          />
+        )}
+        {view === 'CONTACT' && (
+          <ContactPropertyAdmin onOpenSupport={() => setSupportOpen(true)} />
+        )}
+        {view === 'ABOUT' && (
+          <AboutUsView
+            onNavigateHome={() => setActiveView('HOME')}
+            onNavigateCommunity={() => setActiveView('COMMUNITY')}
+            onNavigateProperties={() => setActiveView('PROPERTIES')}
+            onOpenRegister={() => setLoginModalOpen(true)}
+          />
+        )}
         {view === 'DASHBOARD' && (isLoggedIn ? <UserDashboard /> : <AuthRequiredCard view="DASHBOARD" onOpenLoginModal={() => setLoginModalOpen(true)} />)}
         {view === 'DEVELOPER' && isLoggedIn && <DeveloperDashboard />}
         {view === 'PROPERTY_ADMIN' && isLoggedIn && <PropertyAdminDashboard />}

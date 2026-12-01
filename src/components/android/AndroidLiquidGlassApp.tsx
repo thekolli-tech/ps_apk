@@ -5,26 +5,34 @@ import { Share } from '@capacitor/share';
 import {
   ArrowBigDown,
   ArrowBigUp,
+  Award,
   Bell,
-  Building2,
+  BookOpen,
   ChevronDown,
   Compass,
   FileCheck2,
+  FileText,
   Flame,
+  Home,
+  Info,
   LayoutGrid,
   LogIn,
   LogOut,
+  Mail,
   MapPin,
   MessageSquare,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Send,
   Share2,
   ShieldCheck,
   Sparkles,
+  Star,
   TrendingUp,
   User as UserIcon,
+  Video,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { getSafeAvatar } from '../../shared/avatar';
@@ -916,34 +924,103 @@ export const AndroidLiquidGlassApp: React.FC<AndroidLiquidGlassAppProps> = ({
         </div>
       </LiquidGlassBottomSheet>
 
-      {/* Workspaces & Member Hub Sheet */}
+      {/* Workspaces Sheet — Exact Website FEEDS & STUDIO Navigation */}
       <LiquidGlassBottomSheet
         isOpen={workspacesSheetOpen}
         onClose={() => setWorkspacesSheetOpen(false)}
-        title="Property Studio Workspaces"
-        subtitle={isLoggedIn ? `${currentUser.name} (${currentUser.role})` : 'Explore modules or sign in'}
+        title="Workspaces"
+        subtitle={isLoggedIn ? `${currentUser.name} (${currentUser.role})` : 'Property Studio Navigation'}
       >
-        <div className="grid grid-cols-2 gap-2.5">
-          {[
-            { label: 'Verified Properties', view: 'PROPERTIES' as ViewType },
-            { label: 'Market Insights', view: 'MARKET_INSIGHTS' as ViewType },
-            { label: 'Leads Marketplace', view: 'LEADS_MARKET' as ViewType },
-            { label: 'Media & Podcast', view: 'MEDIA' as ViewType },
-            { label: 'Live Sessions', view: 'CONFERENCE' as ViewType },
-            { label: 'Requirements', view: 'REQUIREMENT' as ViewType },
-            { label: 'Programs', view: 'PROGRAMS' as ViewType },
-            { label: 'Reviews & Ratings', view: 'REVIEWS' as ViewType },
-          ].map((item) => (
-            <button
-              key={item.view}
-              type="button"
-              onClick={() => openWorkspace(item.view)}
-              className="h-[46px] px-3.5 rounded-[16px] bg-white/80 border border-white text-left text-[13px] font-semibold text-[#0F1523] flex items-center gap-2 active:scale-95 transition-transform"
-            >
-              <Building2 className="w-4 h-4 text-[#9A7D15] shrink-0" />
-              <span className="truncate">{item.label}</span>
-            </button>
-          ))}
+        <div className="space-y-4">
+          {/* FEEDS */}
+          <div className="space-y-1.5">
+            <div className="ps-android-mono text-[11px] font-bold tracking-widest text-[#9A7D15] uppercase px-1">
+              FEEDS
+            </div>
+            <div className="space-y-1.5">
+              {[
+                { label: 'Home', view: 'HOME' as ViewType, icon: Home },
+                { label: 'Media & Podcast', view: 'MEDIA' as ViewType, icon: Video },
+                { label: 'Market Trends & Insights', view: 'MARKET_INSIGHTS' as ViewType, icon: TrendingUp },
+                { label: 'Review & Rating', view: 'REVIEWS' as ViewType, icon: Star },
+                { label: 'Community Q&A', view: 'COMMUNITY' as ViewType, icon: MessageSquare },
+                { label: 'Live & Latest', view: 'CONFERENCE' as ViewType, icon: Radio, isLive: true },
+                { label: 'Property Requirement', view: 'REQUIREMENT' as ViewType, icon: FileText },
+              ].map((item) => {
+                const Icon = item.icon;
+                const isActive =
+                  (item.view === 'HOME' && activeTab === 'FEED') ||
+                  (activeTab === 'WORKSPACE_VIEW' && activeView === item.view);
+                return (
+                  <button
+                    key={item.view}
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic(ImpactStyle.Light);
+                      setWorkspacesSheetOpen(false);
+                      if (item.view === 'HOME') {
+                        setActiveView('HOME');
+                        setActiveTab('FEED');
+                      } else {
+                        openWorkspace(item.view);
+                      }
+                    }}
+                    className={`w-full h-[46px] px-3.5 rounded-[16px] flex items-center justify-between text-[14px] font-semibold transition-transform active:scale-98 ${
+                      isActive
+                        ? 'liquid-glass-gold text-[#0F1523]'
+                        : 'bg-white/75 border border-white text-[#475569]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#9A7D15]' : 'text-[#475569]'}`} />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.isLive && (
+                      <span className="ps-android-mono inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100/90 text-rose-600 text-[10px] font-bold shrink-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-500" />
+                        LIVE
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="border-t border-white/70" />
+
+          {/* STUDIO */}
+          <div className="space-y-1.5">
+            <div className="ps-android-mono text-[11px] font-bold tracking-widest text-[#9A7D15] uppercase px-1">
+              STUDIO
+            </div>
+            <div className="space-y-1.5">
+              {[
+                { label: 'Contact & Connect', view: 'CONTACT' as ViewType, icon: Mail },
+                { label: 'Programs', view: 'PROGRAMS' as ViewType, icon: BookOpen },
+                { label: 'PS Testimonials', view: 'TESTIMONIALS' as ViewType, icon: Award },
+                { label: 'About Us', view: 'ABOUT' as ViewType, icon: Info },
+              ].map((item) => {
+                const Icon = item.icon;
+                const isActive = activeTab === 'WORKSPACE_VIEW' && activeView === item.view;
+                return (
+                  <button
+                    key={item.view}
+                    type="button"
+                    onClick={() => openWorkspace(item.view)}
+                    className={`w-full h-[46px] px-3.5 rounded-[16px] flex items-center gap-3 text-[14px] font-semibold transition-transform active:scale-98 ${
+                      isActive
+                        ? 'liquid-glass-gold text-[#0F1523]'
+                        : 'bg-white/75 border border-white text-[#475569]'
+                    }`}
+                  >
+                    <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#9A7D15]' : 'text-[#475569]'}`} />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         <div className="pt-2 flex flex-col gap-2">
